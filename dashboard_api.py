@@ -98,24 +98,28 @@ FALLBACK_PRICING = {
     "claude-sonnet-5": {
         "input_cost_per_token": 0.000002,
         "cache_creation_input_token_cost": 0.0000025,
+        "cache_creation_input_token_cost_above_1hr": 0.000004,
         "cache_read_input_token_cost": 0.0000002,
         "output_cost_per_token": 0.00001,
     },
     "claude-fable-5": {
         "input_cost_per_token": 0.00001,
         "cache_creation_input_token_cost": 0.0000125,
+        "cache_creation_input_token_cost_above_1hr": 0.00002,
         "cache_read_input_token_cost": 0.000001,
         "output_cost_per_token": 0.00005,
     },
     "claude-opus-4-8": {
         "input_cost_per_token": 0.000005,
         "cache_creation_input_token_cost": 0.00000625,
+        "cache_creation_input_token_cost_above_1hr": 0.00001,
         "cache_read_input_token_cost": 0.0000005,
         "output_cost_per_token": 0.000025,
     },
     "claude-sonnet-4-6": {
         "input_cost_per_token": 0.000003,
         "cache_creation_input_token_cost": 0.00000375,
+        "cache_creation_input_token_cost_above_1hr": 0.000006,
         "cache_read_input_token_cost": 0.0000003,
         "output_cost_per_token": 0.000015,
     },
@@ -273,17 +277,23 @@ def token_cost_usd(event: dict, pricing: dict) -> tuple[float, str | None]:
     cache_creation_price = model_price.get("cache_creation_input_token_cost")
     if cache_creation_price is None:
         cache_creation_price = input_price
+    cache_creation_1h_price = model_price.get("cache_creation_input_token_cost_above_1hr")
+    if cache_creation_1h_price is None:
+        # Anthropic bills 1-hour cache writes at twice the input rate.
+        cache_creation_1h_price = input_price * 2
     cache_read_price = model_price.get("cache_read_input_token_cost")
     if cache_read_price is None:
         cache_read_price = input_price
     output_price = float(model_price.get("output_cost_per_token") or 0)
     cache_creation_tokens = int(event.get("cache_creation_input_tokens") or 0)
+    cache_creation_1h_tokens = min(int(event.get("cache_write_1h_tokens") or 0), cache_creation_tokens)
     cache_read_tokens = event.get("cache_read_input_tokens")
     if cache_read_tokens is None:
         cache_read_tokens = max(int(event["cached_input_tokens"]) - cache_creation_tokens, 0)
     cost = (
         event["input_tokens"] * input_price
-        + cache_creation_tokens * float(cache_creation_price)
+        + (cache_creation_tokens - cache_creation_1h_tokens) * float(cache_creation_price)
+        + cache_creation_1h_tokens * float(cache_creation_1h_price)
         + int(cache_read_tokens) * float(cache_read_price)
         + event["output_tokens"] * output_price
     )
@@ -1075,6 +1085,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
         "classification": row["classification"],
         "input_tokens": input_tokens,
         "cache_creation_input_tokens": cache_write,
+        "cache_write_1h_tokens": int(row.get("cache_write_1h_tokens") or 0),
         "cache_read_input_tokens": cache_read,
         "cached_input_tokens": cache_read + cache_write,
         "raw_input_tokens": input_tokens + cache_read + cache_write,
@@ -1087,6 +1098,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
             "exact": "Exact response usage",
             "cumulative_fallback": "Cumulative fallback",
             "claude_metadata": "Claude metadata",
+            "claude_message_dedup": "Claude metadata",
             "opencode_recorded": "Recorded by OpenCode",
         }.get(row["semantics"], str(row["semantics"])),
     }
@@ -1242,6 +1254,7 @@ def _usage_group_rows(
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else input_tokens end) repriced_input_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else cache_write_tokens end) repriced_cache_write_tokens,
+               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else cache_write_1h_tokens end) repriced_cache_write_1h_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else output_tokens end) repriced_output_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else 1 end) repriced_events,
                sum(classification = 'counter_reset') counter_resets,
@@ -1368,6 +1381,7 @@ def _price_usage_group(row: dict, pricing: dict, all_scope: bool) -> dict:
                 "model": model,
                 "input_tokens": int(row["repriced_input_tokens"] or 0),
                 "cache_creation_input_tokens": int(row["repriced_cache_write_tokens"] or 0),
+                "cache_write_1h_tokens": int(row["repriced_cache_write_1h_tokens"] or 0),
                 "cache_read_input_tokens": int(row["repriced_cache_read_tokens"] or 0),
                 "cached_input_tokens": int(row["repriced_cache_read_tokens"] or 0)
                 + int(row["repriced_cache_write_tokens"] or 0),
@@ -1496,7 +1510,7 @@ def _diagnostics_from_unibase(unibase: Unibase, provider: str, groups: list[dict
                 select count(*)
                 from canonical_events canonical
                 join active_events active
-                  on active.provider = canonical.provider and active.event_key = canonical.event_key
+                  on active.canonical_event_id = canonical.canonical_event_id
                 where canonical.conflict_state = 'conflict'
                   and active.model not in (select model from disabled_models)
                   and (? = 'all' or canonical.provider = ?)

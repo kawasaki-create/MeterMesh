@@ -28,7 +28,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             self.assertEqual(conn.execute("pragma busy_timeout").fetchone()[0], 30000)
 
     def test_schema_eleven_defaults_to_merged_models(self):
-        self.assertEqual(unibase.SCHEMA_VERSION, 12)
+        self.assertEqual(unibase.SCHEMA_VERSION, 14)
         self.assertEqual(json.loads(self.db.settings()["non_working_weekdays"]), [5, 6])
         self.assertEqual(self.db.settings()["merge_models_across_providers"], 1)
         with self.db.connect(readonly=True) as conn:
@@ -124,6 +124,49 @@ class UnibaseFoundationTests(unittest.TestCase):
             columns = {row[1]: row for row in conn.execute("pragma table_info(sources)")}
         self.assertIn("continuous", columns)
         self.assertEqual(columns["continuous"]["dflt_value"], "0")
+
+    def test_version_twelve_adds_claude_message_columns(self):
+        with self.db.connect() as conn:
+            conn.execute("alter table event_variants drop column cache_write_1h_tokens")
+            conn.execute("alter table event_variants drop column claude_message_complete")
+            conn.execute("alter table active_events drop column cache_write_1h_tokens")
+            conn.execute("pragma user_version = 12")
+
+        reopened = unibase.Unibase(self.db_path)
+
+        with reopened.connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
+            variants = {row[1] for row in conn.execute("pragma table_info(event_variants)")}
+            active = {row[1] for row in conn.execute("pragma table_info(active_events)")}
+        self.assertLessEqual({"cache_write_1h_tokens", "claude_message_complete"}, variants)
+        self.assertIn("cache_write_1h_tokens", active)
+
+    def test_version_thirteen_clears_claude_conflicts_between_session_copies_only(self):
+        self.db.register_source(unibase.DiscoveredSource(
+            "claude-live", "claude", "live", self.root, "live", "Live", True, 1000, None, None, "ready",
+        ))
+        def event(key, stream, model):
+            return {
+                "provider": "claude", "event_key": key, "stream_key": stream, "timestamp_utc": "2026-07-16T12:00:00Z",
+                "occurred_at": 1784203200, "model": model, "semantics": "claude_message_dedup",
+                "classification": "usage_update", "input_tokens": 1,
+            }
+        self.db.add_events("claude-live", None, [
+            event("copied", "session-a", "m"), event("copied", "session-b", "m"),
+            event("disagrees", "session-a", "m"), event("disagrees", "session-a", "other"),
+        ], 1)
+        states = "select event_key, conflict_state from canonical_events order by event_key"
+        expected = [("copied", "clean"), ("disagrees", "conflict")]
+        self.db.rebuild_active_events()
+        with self.db.connect() as conn:
+            self.assertEqual([tuple(row) for row in conn.execute(states)], expected)
+            conn.execute("update canonical_events set conflict_state = 'conflict'")
+            conn.execute("pragma user_version = 13")
+
+        reopened = unibase.Unibase(self.db_path)
+
+        with reopened.connect(readonly=True) as conn:
+            self.assertEqual([tuple(row) for row in conn.execute(states)], expected)
 
     def test_existing_database_can_skip_migration_for_read_paths(self):
         with patch.object(unibase.Unibase, "migrate") as migrate:

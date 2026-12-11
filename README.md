@@ -34,7 +34,7 @@ MeterMesh never resets or migrates `~/.codex/state_5.sqlite` or OpenCode's `open
 Defaults:
 
 ```text
-Codex:    ~/.codex/sessions/**/rollout-*.jsonl
+Codex:    ~/.codex/sessions/**/rollout-*.jsonl and rollout-*.jsonl.zst
 Claude:   ~/.claude/projects/**/*.jsonl
 OpenCode: $XDG_DATA_HOME/opencode/opencode.db
           or ~/.local/share/opencode/opencode.db
@@ -148,7 +148,10 @@ Requests and Settings APIs omit raw provider IDs and absolute source paths. Sour
 
 ## Run
 
-Requirements: Node.js 20+ and Python 3.10+.
+Requirements: Node.js 20+ and Python 3.10+, plus the Python packages in
+`requirements.txt` (`python3 -m pip install -r requirements.txt`). The Windows
+launcher below installs them itself. `zstandard` is needed to read the Codex
+sessions that Codex has compressed to `.jsonl.zst`.
 
 ```bash
 npm install
@@ -165,7 +168,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-windows.ps1
 ```
 
 Node.js 20 or newer and uv must be installed first. The launcher installs the
-small Windows-only `tzdata` dependency automatically. To expose the local
+packages in `requirements.txt` automatically. To expose the local
 dashboard to an iPhone on the
 same Tailscale network, run the launcher with `-Tailscale`, then open the URL
 shown by `tailscale serve status`:

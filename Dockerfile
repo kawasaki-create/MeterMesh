@@ -34,6 +34,9 @@ RUN groupadd --system --gid 10001 metermesh \
 
 WORKDIR /app
 
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
 COPY --from=frontend-builder /app/dist ./dist
 COPY dashboard_api.py unibase.py codex_usage.py claude_usage.py opencode_usage.py ./
 COPY docker/ ./docker/

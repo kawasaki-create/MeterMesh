@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 14
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode")
 SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 400}
@@ -145,6 +145,23 @@ def sanitize_error(error: BaseException | str | None) -> str | None:
 def stable_id(*parts: object) -> str:
     digest = hashlib.sha256("\x1f".join(str(part) for part in parts).encode("utf-8")).hexdigest()
     return digest[:24]
+
+
+def event_payload_hash(event: dict) -> str:
+    payload = {
+        key: event.get(key)
+        for key in (
+            "stream_key", "timestamp_utc", "model", "native_provider_id", "semantics",
+            "classification", "input_tokens", "cache_read_tokens", "cache_write_tokens",
+            "output_tokens", "reasoning_tokens", "cost_usd", "cost_kind",
+        )
+    }
+    # Added only when set, so variants stored by earlier versions keep their hash.
+    if event.get("cache_write_1h_tokens"):
+        payload["cache_write_1h_tokens"] = int(event["cache_write_1h_tokens"])
+    if event.get("claude_message_complete"):
+        payload["claude_message_complete"] = True
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def safe_display_label(value: object, fallback: str) -> str:
@@ -295,8 +312,10 @@ create table event_variants (
     input_tokens integer not null default 0,
     cache_read_tokens integer not null default 0,
     cache_write_tokens integer not null default 0,
+    cache_write_1h_tokens integer not null default 0,
     output_tokens integer not null default 0,
     reasoning_tokens integer not null default 0,
+    claude_message_complete integer not null default 0,
     cost_usd real,
     cost_kind text not null default 'unavailable',
     failed integer not null default 0,
@@ -341,6 +360,7 @@ create table active_events (
     input_tokens integer not null,
     cache_read_tokens integer not null,
     cache_write_tokens integer not null,
+    cache_write_1h_tokens integer not null default 0,
     output_tokens integer not null,
     reasoning_tokens integer not null,
     cost_usd real,
@@ -647,6 +667,40 @@ class Unibase:
                     if "continuous" not in source_columns:
                         conn.execute("alter table sources add column continuous integer not null default 0")
                     conn.execute("pragma user_version = 12")
+                    conn.commit()
+                    version = 12
+                if version == 12:
+                    conn.execute("begin immediate")
+                    for table, column in (
+                        ("event_variants", "cache_write_1h_tokens"),
+                        ("event_variants", "claude_message_complete"),
+                        ("active_events", "cache_write_1h_tokens"),
+                    ):
+                        columns = {row[1] for row in conn.execute(f"pragma table_info({table})")}
+                        if column not in columns:
+                            conn.execute(f"alter table {table} add column {column} integer not null default 0")
+                    conn.execute("pragma user_version = 13")
+                    conn.commit()
+                    version = 13
+                if version == 13:
+                    # Resuming or forking a Claude session copies its messages into a
+                    # new session. Version 13 stored that as a conflict.
+                    conn.execute("begin immediate")
+                    conn.execute(
+                        """
+                        update canonical_events set conflict_state = 'clean'
+                        where provider = 'claude' and conflict_state = 'conflict' and (
+                            select count(distinct ev.model) from event_variants ev
+                            where ev.provider = canonical_events.provider
+                              and ev.event_key = canonical_events.event_key
+                              and exists (
+                                  select 1 from event_occurrences eo
+                                  where eo.event_variant_id = ev.event_variant_id
+                              )
+                        ) <= 1
+                        """
+                    )
+                    conn.execute("pragma user_version = 14")
                     conn.commit()
 
     def settings(self) -> dict:
@@ -1013,26 +1067,8 @@ class Unibase:
         """Store the payload variant and its canonical row; never touches occurrences."""
         provider = str(event["provider"])
         event_key = str(event["event_key"])
-        payload = {
-            key: event.get(key)
-            for key in (
-                "stream_key",
-                "timestamp_utc",
-                "model",
-                "native_provider_id",
-                "semantics",
-                "classification",
-                "input_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-                "output_tokens",
-                "reasoning_tokens",
-                "cost_usd",
-                "cost_kind",
-            )
-        }
-        payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        model = str(payload["model"] or "").strip()
+        payload_hash = event_payload_hash(event)
+        model = str(event.get("model") or "").strip()
         if model and model.lower() != "(unknown)":
             now = utc_now()
             conn.execute(
@@ -1047,28 +1083,31 @@ class Unibase:
                 insert into event_variants(
                     provider, event_key, stream_key, timestamp_utc, occurred_at, model,
                     native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
-                    cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
+                    cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
+                    claude_message_complete, cost_usd, cost_kind,
                     payload_hash, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(provider, event_key, payload_hash) do nothing
                 """,
                 (
                     provider,
                     event_key,
-                    payload["stream_key"],
-                    payload["timestamp_utc"],
+                    event.get("stream_key"),
+                    event.get("timestamp_utc"),
                     int(event["occurred_at"]),
-                    payload["model"],
-                    payload["native_provider_id"],
-                    payload["semantics"],
-                    payload["classification"],
-                    int(payload["input_tokens"] or 0),
-                    int(payload["cache_read_tokens"] or 0),
-                    int(payload["cache_write_tokens"] or 0),
-                    int(payload["output_tokens"] or 0),
-                    int(payload["reasoning_tokens"] or 0),
-                    payload["cost_usd"],
-                    payload["cost_kind"] or "unavailable",
+                    event.get("model"),
+                    event.get("native_provider_id"),
+                    event.get("semantics"),
+                    event.get("classification"),
+                    int(event.get("input_tokens") or 0),
+                    int(event.get("cache_read_tokens") or 0),
+                    int(event.get("cache_write_tokens") or 0),
+                    int(event.get("cache_write_1h_tokens") or 0),
+                    int(event.get("output_tokens") or 0),
+                    int(event.get("reasoning_tokens") or 0),
+                    int(bool(event.get("claude_message_complete"))),
+                    event.get("cost_usd"),
+                    event.get("cost_kind") or "unavailable",
                     payload_hash,
                     utc_now(),
                 ),
@@ -1317,14 +1356,24 @@ class Unibase:
                         select ranked_sources.*,
                                 row_number() over (
                                     partition by provider, event_key
-                                    order by case when semantics = 'codex_global_dedup' then occurred_at end asc,
+                                    order by case when semantics = 'claude_message_dedup' then claude_message_complete end desc,
+                                             case when semantics = 'claude_message_dedup' then output_tokens end desc,
+                                             case when semantics = 'claude_message_dedup'
+                                                  then input_tokens + cache_read_tokens + cache_write_tokens end desc,
+                                             case when semantics = 'claude_message_dedup' then reasoning_tokens end desc,
+                                             case when semantics = 'claude_message_dedup' then cache_write_1h_tokens end desc,
+                                             case when semantics = 'claude_message_dedup' then occurred_at end asc,
+                                             case when semantics = 'codex_global_dedup' then occurred_at end asc,
                                              case when semantics = 'codex_global_dedup' and lower(trim(model)) = '(unknown)' then 1 else 0 end asc,
                                              priority desc, snapshot_date desc, stable_source_id asc,
+                                             case when semantics = 'claude_message_dedup' then payload_hash end asc,
                                              scan_generation desc, payload_hash asc
                                 ) variant_rank,
-                               count(*) over (partition by provider, event_key) variant_count
+                               count(*) over event_group variant_count,
+                               min(model) over event_group != max(model) over event_group model_conflict
                         from ranked_sources
                         where source_rank = 1
+                        window event_group as (partition by provider, event_key)
                     )
                     select * from ranked_variants where variant_rank = 1
                     """
@@ -1358,6 +1407,8 @@ class Unibase:
                     set selected_variant_id = winner.event_variant_id,
                         conflict_state = case
                             when winner.semantics = 'codex_global_dedup' then 'clean'
+                            when winner.semantics = 'claude_message_dedup'
+                                then case when winner.model_conflict then 'conflict' else 'clean' end
                             when winner.variant_count > 1 then 'conflict'
                             else 'clean'
                         end
@@ -1370,13 +1421,14 @@ class Unibase:
                     insert into active_events(
                         canonical_event_id, event_variant_id, generation, provider, event_key, stream_key,
                         timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
-                        input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
-                        cost_usd, cost_kind
+                        input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                        output_tokens, reasoning_tokens, cost_usd, cost_kind
                     )
                     select canonical.canonical_event_id, winner.event_variant_id, ?, winner.provider,
                            winner.event_key, winner.stream_key, winner.timestamp_utc, winner.occurred_at,
                            winner.model, winner.native_provider_id, winner.semantics, winner.classification,
                             winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens,
+                            winner.cache_write_1h_tokens,
                             winner.output_tokens, winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
                     from active_event_winners winner
                     join canonical_events canonical
@@ -1527,7 +1579,10 @@ def _safe_manifest_root(child: Path, root_value: object) -> Path | None:
 
 def _eligible_paths(provider: str, root: Path) -> list[Path]:
     if provider == "codex":
-        return sorted(path for path in (root / "sessions").glob("**/rollout-*.jsonl") if path.is_file())
+        return sorted(
+            path for pattern in ("**/rollout-*.jsonl", "**/rollout-*.jsonl.zst")
+            for path in (root / "sessions").glob(pattern) if path.is_file()
+        )
     if provider == "claude":
         projects = root / "projects"
         excluded = {"tool-results", "file-history"}

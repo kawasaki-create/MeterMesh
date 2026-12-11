@@ -13,7 +13,7 @@ from unibase import ClosingConnection, Unibase, sanitize_error, stable_id
 
 DEFAULT_CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 DEFAULT_CLAUDE_DB = Path.home() / ".claude" / "usage-dashboard.sqlite"
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 
 
 SCHEMA = """
@@ -150,7 +150,22 @@ def parse_unibase_event(item: object) -> dict | None:
     if not any((input_tokens, cache_write_tokens, cache_read_tokens, output_tokens)):
         return None
 
-    native_id = str(item.get("uuid") or message.get("id") or "").strip()
+    output_details = usage.get("output_tokens_details")
+    reasoning_tokens = (
+        min(token_value(output_details, "thinking_tokens"), output_tokens) if isinstance(output_details, dict) else 0
+    )
+    cache_creation = usage.get("cache_creation")
+    cache_write_1h_tokens = (
+        min(token_value(cache_creation, "ephemeral_1h_input_tokens"), cache_write_tokens)
+        if isinstance(cache_creation, dict) else 0
+    )
+    # One API response is logged as several rows, one per content block, that
+    # each repeat its full usage under their own uuid. The message id is what
+    # identifies the billed response.
+    native_id = next(
+        (text for value in (message.get("id"), item.get("requestId"), item.get("uuid")) if (text := str(value or "").strip())),
+        "",
+    )
     session_value = item.get("sessionId") or item.get("session_id") or native_id
     stream_key = _hash_private_id("session", session_value)
     timestamp_text, occurred_at, _, _ = timestamp
@@ -175,13 +190,15 @@ def parse_unibase_event(item: object) -> dict | None:
         "occurred_at": occurred_at,
         "model": model,
         "native_provider_id": "anthropic",
-        "semantics": "claude_metadata",
+        "semantics": "claude_message_dedup",
         "classification": "usage_update",
         "input_tokens": input_tokens,
         "cache_read_tokens": cache_read_tokens,
         "cache_write_tokens": cache_write_tokens,
+        "cache_write_1h_tokens": cache_write_1h_tokens,
         "output_tokens": output_tokens,
-        "reasoning_tokens": 0,
+        "reasoning_tokens": reasoning_tokens,
+        "claude_message_complete": message.get("stop_reason") is not None,
         "cost_usd": None,
         "cost_kind": "unavailable",
     }
@@ -216,6 +233,18 @@ def _prefix_hash(path: Path, size: int) -> str:
     return digest.hexdigest()
 
 
+def _message_preference(event: dict) -> tuple[int, ...]:
+    """Higher is better; the same order rebuild_active_events uses across files and sources."""
+    return (
+        int(event["claude_message_complete"]),
+        event["output_tokens"],
+        event["input_tokens"] + event["cache_read_tokens"] + event["cache_write_tokens"],
+        event["reasoning_tokens"],
+        event["cache_write_1h_tokens"],
+        -event["occurred_at"],
+    )
+
+
 def import_claude_source(
     unibase: Unibase,
     source: dict,
@@ -237,18 +266,35 @@ def import_claude_source(
     dirty_event_keys: set[tuple[str, str]] = set()
     base = root if root.name == "projects" else root / "projects"
     try:
-        for path in files:
-            relative_path = path.relative_to(base).as_posix()
-            file_key = f'file:{stable_id("claude", "source-file", relative_path)}'
+        paths_by_key = {
+            f'file:{stable_id("claude", "source-file", path.relative_to(base).as_posix())}': path
+            for path in files
+        }
+        if non_destructive:
+            absent = unibase.source_file_keys(source_id) - paths_by_key.keys()
+            if any(int(unibase.file_checkpoint(source_id, key)["parser_version"]) < PARSER_VERSION for key in absent):
+                # A resync keeps events of absent files, but those written by an
+                # older parser use row ids and would be counted again next to the
+                # message ids. Change nothing and let the ordinary refresh settle it.
+                unibase.reconcile_source_files(
+                    source_id, scan_generation, unibase.source_file_keys(source_id),
+                    rebuild_active=False, complete=False,
+                )
+                return {
+                    "files": len(files), "scanned_files": 0, "processed_records": 0, "new_events": 0,
+                    "events": len(unibase.active_event_rows("claude")),
+                }
+        for file_key, path in paths_by_key.items():
             seen_paths.append(file_key)
             stat = path.stat()
             previous = unibase.file_checkpoint(source_id, file_key)
+            parser_changed = bool(previous) and int(previous.get("parser_version") or 0) != PARSER_VERSION
             offset = int(previous["complete_offset"]) if previous else 0
             replaced = bool(
                 previous
                 and (
                     force_full_scan
-                    or int(previous.get("parser_version") or 0) != PARSER_VERSION
+                    or parser_changed
                     or stat.st_size < offset
                     or (stat.st_size == int(previous["size"]) and stat.st_mtime_ns != int(previous["mtime_ns"]))
                     or (
@@ -266,7 +312,7 @@ def import_claude_source(
                 complete_offset=0, scan_generation=scan_generation, parser_version=PARSER_VERSION,
             )
             final_offset = offset
-            parsed_events = []
+            messages: dict[str, dict] = {}
             if previous is None or replaced or offset < stat.st_size:
                 scanned_files += 1
                 with path.open("rb") as handle:
@@ -286,18 +332,16 @@ def import_claude_source(
                             continue
                         parsed = parse_unibase_event(item)
                         if parsed:
-                            parsed_events.append(parsed)
                             processed_records += 1
+                            best = messages.get(parsed["event_key"])
+                            if best is None or _message_preference(parsed) > _message_preference(best):
+                                messages[parsed["event_key"]] = parsed
                     final_offset = handle.tell()
-                if replaced:
-                    if non_destructive:
-                        dirty_event_keys.update(
-                            unibase.add_events(source_id, source_file_id, parsed_events, scan_generation)
-                        )
-                    else:
-                        dirty_event_keys.update(
-                            unibase.replace_source_file_events(source_id, source_file_id, parsed_events, scan_generation)
-                        )
+                parsed_events = list(messages.values())
+                if replaced and (parser_changed or not non_destructive):
+                    dirty_event_keys.update(
+                        unibase.replace_source_file_events(source_id, source_file_id, parsed_events, scan_generation)
+                    )
                 else:
                     dirty_event_keys.update(
                         unibase.add_events(source_id, source_file_id, parsed_events, scan_generation)

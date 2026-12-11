@@ -18,6 +18,22 @@ def round_floats(value):
     return value
 
 
+class CacheWritePricingTests(unittest.TestCase):
+    def cost(self, price, cache_write_1h):
+        event = {
+            "model": "m", "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 100, "cache_write_1h_tokens": cache_write_1h,
+        }
+        return dashboard_api.token_cost_usd(event, {"models": {"m": price}, "fallback": {}})[0]
+
+    def test_one_hour_cache_writes_use_their_own_rate(self):
+        price = {"input_cost_per_token": 4, "cache_creation_input_token_cost": 5}
+        self.assertEqual(self.cost(price, 0), 500)
+        self.assertEqual(self.cost(price, 60), 40 * 5 + 60 * 8)
+        self.assertEqual(self.cost({**price, "cache_creation_input_token_cost_above_1hr": 7}, 60), 40 * 5 + 60 * 7)
+        self.assertEqual(self.cost(price, 500), 800, "never more than the cache writes themselves")
+
+
 class SqlUsageTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()

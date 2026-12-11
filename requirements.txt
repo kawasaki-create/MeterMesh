@@ -1,2 +1,4 @@
 # Windows Python builds do not ship the IANA timezone database used by zoneinfo.
 tzdata>=2024.1
+# Codex compresses older rollouts to .jsonl.zst.
+zstandard>=0.23

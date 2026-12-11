@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import io
 import json
 import re
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 DEDUP_USAGE_FIELDS = (
     "input_tokens",
     "cached_input_tokens",
@@ -20,7 +21,71 @@ DEDUP_USAGE_FIELDS = (
     "total_tokens",
 )
 ROLLOUT_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-ROLLOUT_FILENAME = re.compile(r"^rollout-.*\.jsonl$")
+ROLLOUT_FILENAME = re.compile(r"^rollout-.*\.jsonl(?:\.zst)?$")
+
+
+def logical_rollout_path(path: Path) -> Path:
+    """The plain .jsonl path, which identifies a rollout before and after Codex compresses it."""
+    return path.with_suffix("") if path.name.endswith(".jsonl.zst") else path
+
+
+def available_rollout_path(path: Path) -> Path:
+    logical = logical_rollout_path(path)
+    return logical if logical.is_file() else logical.with_name(f"{logical.name}.zst")
+
+
+class _ZstdReader(io.RawIOBase):
+    """Stream a .zst file, raising when it is corrupt or cut short."""
+
+    def __init__(self, path: Path) -> None:
+        try:
+            import zstandard
+        except ImportError as exc:
+            raise RuntimeError(
+                "Reading compressed Codex rollouts requires the zstandard package; "
+                "install requirements.txt"
+            ) from exc
+        self._error = zstandard.ZstdError
+        self._decompressor = zstandard.ZstdDecompressor()
+        self._frame = self._decompressor.decompressobj()
+        self._started = True
+        self._pending = memoryview(b"")
+        self._file = path.open("rb")
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        while not self._pending:
+            chunk = self._frame.unused_data if self._frame.eof else b""
+            if self._frame.eof:
+                self._frame = self._decompressor.decompressobj()
+                self._started = False
+            chunk = chunk or self._file.read(128 * 1024)
+            if not chunk:
+                if self._started:
+                    raise RuntimeError("Cannot decompress Codex rollout: incomplete Zstandard data")
+                return 0
+            self._started = True
+            try:
+                self._pending = memoryview(self._frame.decompress(chunk))
+            except self._error as exc:
+                raise RuntimeError("Cannot decompress Codex rollout: corrupt Zstandard data") from exc
+        size = min(len(buffer), len(self._pending))
+        buffer[:size] = self._pending[:size]
+        self._pending = self._pending[size:]
+        return size
+
+    def close(self) -> None:
+        if not self.closed and hasattr(self, "_file"):
+            self._file.close()
+        super().close()
+
+
+def open_rollout_text(path: Path) -> io.TextIOWrapper:
+    if path.name.endswith(".jsonl.zst"):
+        return io.TextIOWrapper(io.BufferedReader(_ZstdReader(path), 1024 * 1024), encoding="utf-8", errors="replace")
+    return path.open(encoding="utf-8", errors="replace")
 
 
 def canonical_json(value: object) -> str:
@@ -74,7 +139,7 @@ def scan_rollout_deduplicated_usage(rollout_path: Path, stream_key: str, model: 
         "minimum_timestamp": None,
         "maximum_timestamp": None,
     }
-    with rollout_path.open(encoding="utf-8", errors="replace") as handle:
+    with open_rollout_text(rollout_path) as handle:
         for line_number, line in enumerate(handle, 1):
             diagnostics["processed_lines"] += 1
             try:
@@ -82,9 +147,15 @@ def scan_rollout_deduplicated_usage(rollout_path: Path, stream_key: str, model: 
             except json.JSONDecodeError:
                 diagnostics["malformed_lines"] += 1
                 continue
+            payload = item.get("payload") or {}
+            if item.get("type") in {"session_meta", "turn_context"}:
+                # A thread can switch models; each turn is billed to its own.
+                turn_model = payload.get("model") if isinstance(payload, dict) else None
+                if isinstance(turn_model, str) and turn_model.strip():
+                    model = turn_model.strip()
+                continue
             if item.get("type") != "event_msg":
                 continue
-            payload = item.get("payload") or {}
             if not isinstance(payload, dict) or payload.get("type") != "token_count":
                 continue
             diagnostics["token_count_events"] += 1
@@ -116,7 +187,14 @@ def scan_rollout_deduplicated_usage(rollout_path: Path, stream_key: str, model: 
 
 def codex_usage_files(root: Path) -> list[Path]:
     sessions = root / "sessions"
-    return sorted(path for path in sessions.glob("**/rollout-*.jsonl") if path.is_file()) if sessions.is_dir() else []
+    if not sessions.is_dir():
+        return []
+    files: dict[Path, Path] = {}
+    # Plain files sort before their .zst twin, so they win while both exist.
+    for path in sorted(sessions.glob("**/rollout-*.jsonl*")):
+        if ROLLOUT_FILENAME.fullmatch(path.name) and path.is_file():
+            files.setdefault(logical_rollout_path(path), path)
+    return sorted(files.values())
 
 
 def _file_hash(path: Path) -> str:
@@ -130,7 +208,7 @@ def _file_hash(path: Path) -> str:
 def rollout_metadata(path: Path, content_hash: str) -> tuple[str, str]:
     session_id = None
     model = None
-    with path.open(encoding="utf-8", errors="ignore") as handle:
+    with open_rollout_text(path) as handle:
         for _ in range(80):
             line = handle.readline()
             if not line:
@@ -197,7 +275,7 @@ def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
         if validated is None:
             complete = False
             continue
-        path, _, _ = validated
+        path = logical_rollout_path(validated[0])
         rollouts[path] = str(row["model"] or "(unknown)")
     return rollouts, complete
 
@@ -228,9 +306,8 @@ def import_codex_source(
     missing_external_keys: set[str] = set()
     default_paths = set()
     for path in default_files:
-        resolved = path.resolve()
-        default_paths.add(resolved)
-        relative = path.relative_to(root).as_posix()
+        default_paths.add(logical_rollout_path(path.resolve()))
+        relative = logical_rollout_path(path).relative_to(root).as_posix()
         inventory.append((path, f'file:{stable_id("codex", "source-file", relative)}'))
     for path in (sorted(state_rollouts) if is_live else []):
         if path in default_paths:
@@ -243,14 +320,15 @@ def import_codex_source(
         root_key = stable_id("codex", "rollout-root", str(sessions_root))
         file_key = stable_id("codex", "source-file", relative)
         external_key = f"external:{root_key}:{file_key}"
-        if not resolved.is_file():
+        physical = available_rollout_path(resolved)
+        if not physical.is_file():
             # Codex keeps a thread row after its rollout is deleted or its
             # volume goes offline, so this is a normal steady state, not an
             # incomplete inventory. Whatever was already indexed for the
             # rollout is retained below until the state drops the row.
             missing_external_keys.add(external_key)
             continue
-        inventory.append((resolved, external_key))
+        inventory.append((physical, external_key))
 
     if require_state_inventory and not state_inventory_complete:
         raise RuntimeError("Codex state inventory is unavailable or incomplete")
@@ -300,7 +378,8 @@ def import_codex_source(
                 scan_generation=scan_generation, parser_version=parser_version,
             )
             stream_key, metadata_model = rollout_metadata(path, content_hash)
-            model = state_rollouts.get(path.resolve(), backup_models.get(path.name, metadata_model))
+            logical = logical_rollout_path(path.resolve())
+            model = state_rollouts.get(logical, backup_models.get(logical.name, metadata_model))
             telemetry = scan_rollout_deduplicated_usage(path, stream_key, model)
             diagnostics = telemetry["diagnostics"]
             processed_lines += int(diagnostics["processed_lines"])
@@ -321,7 +400,7 @@ def import_codex_source(
                     "stream_key": stream_key,
                     "timestamp_utc": item["timestamp_utc"],
                     "occurred_at": item["occurred_at"],
-                    "model": model,
+                    "model": item["model"],
                     "native_provider_id": "openai",
                     "semantics": "codex_global_dedup",
                     "classification": item["classification"],

@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import zstandard
+
 import codex_usage
 import dashboard_api
 import unibase
@@ -136,8 +138,8 @@ class CodexUsageAdapterTests(unittest.TestCase):
     def test_imports_additional_rollout_paths_from_state(self):
         default_path = self.codex_root / "sessions" / "a" / "rollout-shared.jsonl"
         external_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-shared.jsonl"
-        write_rows(default_path, [session_meta("default"), token("2026-07-16T12:00:00Z", usage(5), rate_limits={"used": 1})])
-        write_rows(external_path, [session_meta("external"), token("2026-07-16T12:01:00Z", usage(7), rate_limits={"used": 2})])
+        write_rows(default_path, [session_meta("default", None), token("2026-07-16T12:00:00Z", usage(5), rate_limits={"used": 1})])
+        write_rows(external_path, [session_meta("external", None), token("2026-07-16T12:01:00Z", usage(7), rate_limits={"used": 2})])
         write_state(
             self.codex_root / "state_5.sqlite",
             [("default", str(default_path), "gpt-default"), ("external", str(external_path), "gpt-external")],
@@ -189,7 +191,7 @@ class CodexUsageAdapterTests(unittest.TestCase):
 
     def test_missing_state_preserves_committed_external_events(self):
         external_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-external.jsonl"
-        write_rows(external_path, [session_meta("external"), token("2026-07-16T12:01:00Z", usage(7))])
+        write_rows(external_path, [session_meta("external", None), token("2026-07-16T12:01:00Z", usage(7))])
         state_path = self.codex_root / "state_5.sqlite"
         write_state(state_path, [("external", str(external_path), "gpt-external")])
         self.import_source()
@@ -206,7 +208,7 @@ class CodexUsageAdapterTests(unittest.TestCase):
 
     def test_missing_external_file_preserves_committed_event_until_state_removes_it(self):
         external_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-external.jsonl"
-        write_rows(external_path, [session_meta("external"), token("2026-07-16T12:01:00Z", usage(7))])
+        write_rows(external_path, [session_meta("external", None), token("2026-07-16T12:01:00Z", usage(7))])
         state_path = self.codex_root / "state_5.sqlite"
         write_state(state_path, [("external", str(external_path), "gpt-external")])
         self.import_source()
@@ -225,9 +227,9 @@ class CodexUsageAdapterTests(unittest.TestCase):
         kept_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-kept.jsonl"
         gone_path = self.root / ".codex-gone" / "sessions" / "c" / "rollout-gone.jsonl"
         never_indexed_path = self.root / ".codex-gone" / "sessions" / "c" / "rollout-never.jsonl"
-        write_rows(default_path, [session_meta("default"), token("2026-07-16T12:00:00Z", usage(5), rate_limits={"used": 1})])
-        write_rows(kept_path, [session_meta("kept"), token("2026-07-16T12:01:00Z", usage(7), rate_limits={"used": 2})])
-        write_rows(gone_path, [session_meta("gone"), token("2026-07-16T12:02:00Z", usage(11), rate_limits={"used": 3})])
+        write_rows(default_path, [session_meta("default", None), token("2026-07-16T12:00:00Z", usage(5), rate_limits={"used": 1})])
+        write_rows(kept_path, [session_meta("kept", None), token("2026-07-16T12:01:00Z", usage(7), rate_limits={"used": 2})])
+        write_rows(gone_path, [session_meta("gone", None), token("2026-07-16T12:02:00Z", usage(11), rate_limits={"used": 3})])
         write_state(
             self.codex_root / "state_5.sqlite",
             [
@@ -279,6 +281,87 @@ class CodexUsageAdapterTests(unittest.TestCase):
                 state_path=self.codex_root / "missing-state.sqlite",
                 require_state_inventory=True,
             )
+
+    @staticmethod
+    def compress(path):
+        compressed = path.with_name(path.name + ".zst")
+        compressed.write_bytes(zstandard.ZstdCompressor().compress(path.read_bytes()))
+        path.unlink()
+        return compressed
+
+    def test_compressing_a_rollout_keeps_its_usage_and_checkpoint(self):
+        path = self.codex_root / "sessions" / "a" / "rollout-a.jsonl"
+        write_rows(path, [session_meta("session-1"), token("2026-07-16T12:00:00Z", usage(10, 2, 3))])
+        self.import_source()
+        before = self.unibase.source_file_keys("codex-live")
+        self.compress(path)
+
+        self.import_source()
+
+        self.assertEqual(self.unibase.source_file_keys("codex-live"), before)
+        self.assertEqual([row["input_tokens"] for row in self.unibase.active_event_rows("codex")], [8])
+        self.assertEqual(self.import_source()["scanned_files"], 0)
+
+    def test_compressed_rollout_listed_in_state_by_its_plain_path_is_imported(self):
+        path = self.root / ".codex-work" / "sessions" / "b" / "rollout-external.jsonl"
+        write_rows(path, [session_meta("external"), token("2026-07-16T12:00:00Z", usage(7))])
+        self.compress(path)
+        (self.codex_root / "sessions").mkdir(parents=True)
+        write_state(self.codex_root / "state_5.sqlite", [("external", str(path), "gpt-external")])
+
+        self.import_source()
+
+        self.assertEqual([row["input_tokens"] for row in self.unibase.active_event_rows("codex")], [7])
+
+    def test_plain_rollout_wins_while_both_representations_exist(self):
+        path = self.codex_root / "sessions" / "a" / "rollout-a.jsonl"
+        write_rows(path, [session_meta("session-1"), token("2026-07-16T12:00:00Z", usage(10))])
+        path.with_name(path.name + ".zst").write_bytes(b"still being written")
+
+        self.assertEqual(codex_usage.codex_usage_files(self.codex_root), [path])
+
+    def test_damaged_compressed_rollout_is_an_error_and_keeps_committed_usage(self):
+        path = self.codex_root / "sessions" / "a" / "rollout-a.jsonl"
+        write_rows(path, [session_meta("session-1"), token("2026-07-16T12:00:00Z", usage(10))])
+        self.import_source()
+        compressed = self.compress(path)
+        data = compressed.read_bytes()
+        for damaged in (data[:-5], b"not zstandard", b""):
+            with self.subTest(size=len(damaged)):
+                compressed.write_bytes(damaged)
+                with self.assertRaisesRegex(RuntimeError, "Cannot decompress"):
+                    self.import_source()
+                self.assertEqual(len(self.unibase.active_event_rows("codex")), 1)
+
+    def test_multiple_zstandard_frames_are_read_to_the_end(self):
+        path = self.root / "rollout-frames.jsonl.zst"
+        compress = zstandard.ZstdCompressor().compress
+        path.write_bytes(compress(b"one\ntw") + compress(b"o\nthree\n"))
+        with codex_usage.open_rollout_text(path) as handle:
+            self.assertEqual(handle.read().split(), ["one", "two", "three"])
+
+    def test_usage_is_attributed_to_the_model_of_its_turn(self):
+        def turn(model):
+            return {"timestamp": "2026-07-16T12:00:00Z", "type": "turn_context", "payload": {"model": model}}
+
+        write_rows(self.codex_root / "sessions" / "a" / "rollout-a.jsonl", [
+            session_meta("session-1", "gpt-first"),
+            token("2026-07-16T12:00:00Z", usage(1)),
+            turn("gpt-second"),
+            token("2026-07-16T12:01:00Z", usage(2)),
+            turn(None),
+            token("2026-07-16T12:02:00Z", usage(3)),
+        ])
+        write_state(self.codex_root / "state_5.sqlite", [
+            ("session-1", str(self.codex_root / "sessions" / "a" / "rollout-a.jsonl"), "gpt-latest"),
+        ])
+
+        self.import_source()
+
+        self.assertEqual(
+            [row["model"] for row in self.unibase.active_event_rows("codex")],
+            ["gpt-first", "gpt-second", "gpt-second"],
+        )
 
     def test_windows_filename_uuid_fallback(self):
         path = self.root / "folder\\rollout-2026-07-16T00-00-00-123e4567-e89b-12d3-a456-426614174000.jsonl"

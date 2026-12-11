@@ -288,6 +288,90 @@ class ClaudeUnibaseAdapterTests(unittest.TestCase):
         self.assertEqual(len(self.unibase.active_event_rows("claude")), 1)
         self.assertFalse(self.unibase.sources("claude")[0]["stale"])
 
+    @staticmethod
+    def message_row(uuid, message_id, output_tokens, *, stop_reason=None, session="session-1", cache_1h=0, second=0):
+        row = assistant_event(
+            uuid, session, f"2026-07-16T12:00:{second:02d}Z", "claude-sonnet-5",
+            input_tokens=10, cache_creation=100, cache_read=1000, output_tokens=output_tokens,
+        )
+        row["message"]["id"] = message_id
+        row["message"]["stop_reason"] = stop_reason
+        row["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": cache_1h}
+        return row
+
+    def test_rows_of_one_message_count_once_with_its_final_usage(self):
+        write_rows(self.projects_path / "session.jsonl", [
+            self.message_row("row-1", "msg-1", 3),
+            self.message_row("row-2", "msg-1", 50, stop_reason="end_turn", cache_1h=80, second=1),
+            self.message_row("row-3", "msg-1", 3, second=2),
+            self.message_row("row-4", "msg-2", 7, stop_reason="end_turn", second=3),
+        ])
+
+        self.import_source()
+
+        events = self.unibase.active_event_rows("claude")
+        self.assertEqual([row["output_tokens"] for row in events], [50, 7])
+        self.assertEqual([row["cache_read_tokens"] for row in events], [1000, 1000])
+        self.assertEqual([row["cache_write_1h_tokens"] for row in events], [80, 0])
+
+    def test_message_split_across_refreshes_and_files_counts_once(self):
+        transcript = self.projects_path / "session.jsonl"
+        write_rows(transcript, [self.message_row("row-1", "msg-1", 3)])
+        self.import_source()
+        write_rows(transcript, [self.message_row("row-2", "msg-1", 50, stop_reason="end_turn", second=1)], mode="a")
+        self.import_source()
+        write_rows(self.projects_path / "copy.jsonl", [self.message_row("row-3", "msg-1", 3, second=2)])
+        self.import_source()
+
+        events = self.unibase.active_event_rows("claude")
+        self.assertEqual([row["output_tokens"] for row in events], [50])
+        with self.unibase.connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("select conflict_state from canonical_events").fetchone()[0], "clean")
+
+    def import_with_previous_parser(self):
+        """Index the way parser 3 did: one event per row uuid."""
+        current = claude_usage.parse_unibase_event
+
+        def by_uuid(item):
+            event = current(item)
+            return event and {**event, "event_key": item["uuid"], "semantics": "claude_metadata"}
+
+        with patch.object(claude_usage, "parse_unibase_event", by_uuid), patch.object(claude_usage, "PARSER_VERSION", 3):
+            self.import_source()
+
+    def test_parser_upgrade_replaces_row_events_on_refresh_and_resync(self):
+        rows = [self.message_row("row-1", "msg-1", 3), self.message_row("row-2", "msg-1", 50, stop_reason="end_turn")]
+        for resync in (False, True):
+            with self.subTest(resync=resync):
+                transcript = self.projects_path / f"session-{resync}.jsonl"
+                write_rows(transcript, rows)
+                self.import_with_previous_parser()
+                self.assertEqual(len(self.unibase.active_event_rows("claude")), 2)
+
+                claude_usage.import_claude_source(
+                    self.unibase, self.unibase.sources("claude")[0], force_full_scan=resync, non_destructive=resync,
+                )
+
+                self.assertEqual([row["output_tokens"] for row in self.unibase.active_event_rows("claude")], [50])
+                transcript.unlink()
+                self.import_source()
+
+    def test_resync_defers_when_an_absent_file_was_indexed_by_the_previous_parser(self):
+        rows = [self.message_row("row-1", "msg-1", 3), self.message_row("row-2", "msg-1", 50, stop_reason="end_turn")]
+        write_rows(self.projects_path / "old-name.jsonl", rows)
+        self.import_with_previous_parser()
+        (self.projects_path / "old-name.jsonl").rename(self.projects_path / "new-name.jsonl")
+
+        claude_usage.import_claude_source(
+            self.unibase, self.unibase.sources("claude")[0], force_full_scan=True, non_destructive=True,
+        )
+        self.assertEqual(len(self.unibase.active_event_rows("claude")), 2)
+        self.assertTrue(self.unibase.sources("claude")[0]["stale"])
+
+        self.import_source()
+        self.assertEqual([row["output_tokens"] for row in self.unibase.active_event_rows("claude")], [50])
+        self.assertFalse(self.unibase.sources("claude")[0]["stale"])
+
 
 if __name__ == "__main__":
     unittest.main()

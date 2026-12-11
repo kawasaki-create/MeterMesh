@@ -7,6 +7,12 @@
 - Fixed OpenCode usage going missing from the dashboard when new or updated messages were read through OpenCode's write-ahead log before the main database file changed. Every scan now re-projects exactly the events it changed, an idle scan no longer touches the index, and events left out by earlier versions are restored automatically on the next OpenCode scan.
 - Fixed the live Codex source being re-read in full on every refresh, and shown as an error, when the Codex state database still lists a session whose rollout file is gone. Usage already indexed for such a session is kept until Codex drops it from its state; only an unreadable state database is still treated as an incomplete inventory.
 - Fixed Reset Unibase reporting a failure on Windows after the rebuilt index had already been published, and leaving its staging copy behind: the staging database is now closed before it is removed, and a staging file that cannot be removed no longer fails the operation.
+- Fixed Claude usage being counted about twice: Claude Code logs one API response as several transcript rows that each repeat its full usage, and every row was counted. Usage is now counted once per message, using its final token counts. Existing indexes are corrected automatically by one full Claude rescan, so past Claude totals will drop.
+- Priced Claude 1-hour prompt-cache writes at their own rate (twice the input rate) instead of the 5-minute rate, and recorded Claude thinking tokens as reasoning tokens.
+- Added Codex `.jsonl.zst` rollouts. Codex compresses older sessions, and their usage disappeared from the index once the plain file was gone; it is restored by the next refresh. This needs the `zstandard` Python package from `requirements.txt`.
+- Attributed Codex usage to the model of the turn that produced it instead of the session's most recent model.
+- Fixed Data Health taking 10 seconds or more to open for Claude when the index holds conflicts.
+- Stopped reporting a Claude message that was copied into a resumed or forked session as an index conflict. Its usage was already counted once; only copies that disagree on the model are still reported.
 
 ## 2.2.3 - 2026-08-09
 
