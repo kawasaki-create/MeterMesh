@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -390,6 +391,362 @@ class OpenCodeV2OnlyTests(_OpenCodeImportTest):
 
         self.assertEqual(len(self.unibase.active_event_rows("opencode")), 1)
         self.assertTrue(self.unibase.sources("opencode")[0]["stale"])
+
+
+T0 = 1784203200000
+MINUTE = 60 * 1000
+
+
+class OpenCodeWalIncrementalTests(_OpenCodeImportTest):
+    """OpenCode commits into opencode.db-wal; the main file's mtime only moves at
+    a checkpoint. Every scan must project what it stored, whatever the mtime says,
+    and a scan that stored nothing new must leave the generation alone."""
+
+    source_factory = staticmethod(lambda path: create_v2_database(path, legacy=False))
+
+    def setUp(self):
+        super().setUp()
+        # Writer stays open and never auto-checkpoints, like a running OpenCode.
+        self.source_conn.execute("pragma wal_autocheckpoint = 0")
+
+    def main_file_mtime(self):
+        return self.db_path.stat().st_mtime_ns
+
+    def generation(self):
+        return int(self.unibase.settings()["generation"])
+
+    def inputs(self):
+        return sorted(row["input_tokens"] for row in self.unibase.active_event_rows("opencode"))
+
+    def occurrences(self):
+        with self.unibase.connect(readonly=True) as conn:
+            return sorted(tuple(row) for row in conn.execute("select * from event_occurrences"))
+
+    def assert_projection_consistent(self):
+        with self.unibase.connect(readonly=True) as conn:
+            unprojected = conn.execute(
+                """
+                select count(*) from canonical_events ce
+                where ce.provider = 'opencode' and ce.selected_variant_id is null and exists (
+                    select 1 from event_variants ev
+                    join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
+                    where ev.provider = ce.provider and ev.event_key = ce.event_key
+                )
+                """
+            ).fetchone()[0]
+            orphaned = conn.execute(
+                """
+                select count(*) from active_events ae
+                where not exists (select 1 from event_occurrences eo where eo.event_variant_id = ae.event_variant_id)
+                """
+            ).fetchone()[0]
+        self.assertEqual((unprojected, orphaned), (0, 0))
+
+    def strand(self, message_id):
+        """Reproduce the damage older versions left: occurrence stored, no active row."""
+        key = unibase.stable_id("opencode", "message", message_id)
+        with self.unibase.connect() as conn:
+            conn.execute("delete from active_events where provider = 'opencode' and event_key = ?", (key,))
+            conn.execute(
+                "update canonical_events set selected_variant_id = null where provider = 'opencode' and event_key = ?",
+                (key,),
+            )
+            conn.commit()
+
+    def test_row_added_through_wal_is_projected_on_a_later_scan(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.import_source()
+        mtime = self.main_file_mtime()
+
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 10 * MINUTE)
+        self.assertEqual(self.main_file_mtime(), mtime, "precondition: the write must stay in the WAL")
+        result = self.import_source()
+
+        self.assertEqual(result["events"], 2)
+        self.assertEqual(self.inputs(), [5, 6])
+        self.assert_projection_consistent()
+
+    def test_wal_rows_survive_the_cursor_moving_past_the_overlap(self):
+        self.add_session_message("m1", session_message_data(input_tokens=1), updated=T0)
+        self.import_source()
+        mtime = self.main_file_mtime()
+        for index, minutes in ((2, 10), (3, 20)):
+            self.add_session_message(f"m{index}", session_message_data(input_tokens=index), updated=T0 + minutes * MINUTE)
+            self.assertEqual(self.main_file_mtime(), mtime, "precondition: the write must stay in the WAL")
+            self.import_source()
+            self.assertEqual(self.inputs(), list(range(1, index + 1)))
+
+        self.source_conn.execute("pragma wal_checkpoint(truncate)").fetchall()
+        self.add_session_message("m4", session_message_data(input_tokens=4), updated=T0 + 40 * MINUTE)
+        self.import_source()
+
+        self.assertEqual(self.inputs(), [1, 2, 3, 4])
+        self.assert_projection_consistent()
+
+    def test_row_updated_through_wal_replaces_the_projected_payload(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 10_000)
+        self.import_source()
+        mtime = self.main_file_mtime()
+
+        for step, tokens in enumerate((9, 12), start=2):
+            self.add_session_message("m1", session_message_data(input_tokens=tokens), updated=T0 + step * 10_000)
+            self.assertEqual(self.main_file_mtime(), mtime, "precondition: the write must stay in the WAL")
+            self.import_source()
+            self.assertEqual(self.inputs(), [6, tokens])
+
+        self.assert_projection_consistent()
+
+    def test_row_deleted_through_wal_is_removed(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 10_000)
+        self.import_source()
+        mtime = self.main_file_mtime()
+
+        self.source_conn.execute("delete from session_message where id = 'm1'")
+        self.source_conn.commit()
+        self.assertEqual(self.main_file_mtime(), mtime, "precondition: the write must stay in the WAL")
+        self.import_source()
+
+        self.assertEqual(self.inputs(), [6])
+
+    def test_idle_rescan_keeps_generation_and_occurrences(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 10_000)
+        self.import_source()
+        generation = self.generation()
+        active = self.unibase.active_event_rows("opencode")
+        occurrences = self.occurrences()
+
+        for _ in range(3):
+            self.import_source()
+        self.assertEqual(self.generation(), generation)
+
+        # A checkpoint or a touch moves the main file's mtime without changing a row.
+        self.source_conn.execute("pragma wal_checkpoint(truncate)").fetchall()
+        stat = self.db_path.stat()
+        os.utime(self.db_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+        self.import_source()
+
+        self.assertEqual(self.generation(), generation)
+        self.assertEqual(self.unibase.active_event_rows("opencode"), active)
+        self.assertEqual(self.occurrences(), occurrences, "unchanged occurrences keep their scan_generation")
+        self.assertFalse(self.unibase.sources("opencode")[0]["stale"])
+
+    def test_changed_scan_bumps_generation_once_and_restamps_only_the_changed_key(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.import_source()
+        generation = self.generation()
+
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 10_000)
+        self.import_source()
+
+        self.assertEqual(self.generation(), generation + 1)
+        stamps = {row["input_tokens"]: row["generation"] for row in self.unibase.active_event_rows("opencode")}
+        self.assertEqual(stamps, {5: generation, 6: generation + 1})
+        self.assertLessEqual(max(row[3] for row in self.occurrences()), self.generation())
+
+    def test_stranded_event_outside_the_overlap_is_healed_by_the_next_scan(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 10 * MINUTE)
+        self.add_session_message("m3", session_message_data(input_tokens=7), updated=T0 + 60 * MINUTE)
+        self.import_source()
+        self.strand("m2")
+        self.assertEqual(self.inputs(), [5, 7])
+        generation = self.generation()
+
+        self.import_source()
+
+        self.assertEqual(self.inputs(), [5, 6, 7])
+        self.assertEqual(self.generation(), generation + 1)
+        self.assert_projection_consistent()
+        self.import_source()
+        self.assertEqual(self.generation(), generation + 1)
+
+    def test_active_row_on_a_variant_without_occurrences_is_healed(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.import_source()
+        self.add_session_message("m1", session_message_data(input_tokens=9), updated=T0 + 10_000)
+        self.add_session_message("m2", session_message_data(input_tokens=7), updated=T0 + 60 * MINUTE)
+        self.import_source()
+        self.assertEqual(self.inputs(), [7, 9])
+        key = unibase.stable_id("opencode", "message", "m1")
+        with self.unibase.connect() as conn:
+            superseded = conn.execute(
+                "select event_variant_id from event_variants where provider = 'opencode' and event_key = ? and input_tokens = 5",
+                (key,),
+            ).fetchone()[0]
+            conn.execute(
+                "update active_events set event_variant_id = ?, input_tokens = 5 where provider = 'opencode' and event_key = ?",
+                (superseded, key),
+            )
+            conn.execute(
+                "update canonical_events set selected_variant_id = ? where provider = 'opencode' and event_key = ?",
+                (superseded, key),
+            )
+            conn.commit()
+        self.assertEqual(self.inputs(), [5, 7])
+
+        self.import_source()
+
+        self.assertEqual(self.inputs(), [7, 9])
+        self.assert_projection_consistent()
+
+    def test_forced_full_scan_reprojects_every_key_of_the_source(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.add_session_message("m2", session_message_data(input_tokens=6), updated=T0 + 60 * MINUTE)
+        self.import_source()
+        with self.unibase.connect() as conn:
+            # Drift the self-check cannot see: right variant, wrong projected numbers.
+            conn.execute("update active_events set input_tokens = 500 where provider = 'opencode'")
+            conn.commit()
+        self.import_source()
+        self.assertEqual(self.inputs(), [500, 500])
+
+        opencode_usage.import_opencode_source(self.unibase, self.unibase.sources("opencode")[0], force_full_scan=True)
+
+        self.assertEqual(self.inputs(), [5, 6])
+
+    def test_resync_after_idle_scans_selects_the_updated_payload(self):
+        expected = {}
+        for index, tokens in enumerate(range(100, 112)):
+            message_id = f"m{index}"
+            key = unibase.stable_id("opencode", "message", message_id)
+            updated = T0 + index * 60 * MINUTE
+            self.add_session_message(message_id, session_message_data(input_tokens=5), updated=updated)
+            self.import_source()
+            self.import_source()
+            self.add_session_message(message_id, session_message_data(input_tokens=tokens), updated=updated + 10_000)
+
+            opencode_usage.import_opencode_source(
+                self.unibase, self.unibase.sources("opencode")[0], force_full_scan=True, non_destructive=True
+            )
+
+            expected[key] = tokens
+            self.assertEqual(
+                {row["event_key"]: row["input_tokens"] for row in self.unibase.active_event_rows("opencode")},
+                expected,
+            )
+            self.assertTrue(self.unibase.sources("opencode")[0]["stale"])
+            with self.unibase.connect(readonly=True) as conn:
+                retained = conn.execute(
+                    """
+                    select count(*) from event_occurrences eo
+                    join event_variants ev on ev.event_variant_id = eo.event_variant_id
+                    where ev.provider = 'opencode' and ev.event_key = ?
+                    """,
+                    (key,),
+                ).fetchone()[0]
+            self.assertEqual(retained, 2, "a non-destructive scan keeps the superseded variant")
+
+        opencode_usage.import_opencode_source(self.unibase, self.unibase.sources("opencode")[0], force_full_scan=True)
+
+        self.assertEqual(
+            {row["event_key"]: row["input_tokens"] for row in self.unibase.active_event_rows("opencode")},
+            expected,
+        )
+        self.assertEqual(len(self.occurrences()), len(expected))
+        self.assertFalse(self.unibase.sources("opencode")[0]["stale"])
+        self.assert_projection_consistent()
+
+    def test_disabled_source_is_never_activated_or_rescanned_into_a_bump(self):
+        backup_dir = self.root / "backup"
+        backup_dir.mkdir()
+        backup_conn = create_v2_database(backup_dir / "opencode.db", legacy=False)
+        self.addCleanup(backup_conn.close)
+        backup_conn.execute(
+            "insert into session_message(id, session_id, type, time_created, time_updated, data) values ('b1', 's', 'assistant', ?, ?, ?)",
+            (T0, T0, json.dumps(session_message_data(input_tokens=42))),
+        )
+        backup_conn.commit()
+        self.unibase.register_source(unibase.DiscoveredSource(
+            "opencode-backup", "opencode", "normalized_backup", backup_dir, "backup", "Backup",
+            False, 500, "snap", "2026-07-16T00:00:00Z", "ready",
+        ))
+        backup = next(row for row in self.unibase.sources("opencode") if row["source_id"] == "opencode-backup")
+        self.assertFalse(backup["enabled"])
+
+        opencode_usage.import_opencode_source(self.unibase, backup)
+        generation = self.generation()
+        opencode_usage.import_opencode_source(self.unibase, backup)
+
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(self.generation(), generation)
+
+    def source_row(self, source_id):
+        return next(row for row in self.unibase.sources("opencode") if row["source_id"] == source_id)
+
+    def import_live(self):
+        return opencode_usage.import_opencode_source(self.unibase, self.source_row("opencode-live"))
+
+    def add_enabled_backup_holding(self, message_id, tokens):
+        """A second, lower-priority enabled source that holds the same message id."""
+        backup_dir = self.root / "backup"
+        backup_dir.mkdir()
+        backup_conn = create_v2_database(backup_dir / "opencode.db", legacy=False)
+        self.addCleanup(backup_conn.close)
+        backup_conn.execute(
+            "insert into session_message(id, session_id, type, time_created, time_updated, data) values (?, 'private-session', 'assistant', ?, ?, ?)",
+            (message_id, T0 - 1000, T0, json.dumps(session_message_data(input_tokens=tokens))),
+        )
+        backup_conn.commit()
+        self.unibase.register_source(unibase.DiscoveredSource(
+            "opencode-backup", "opencode", "normalized_backup", backup_dir, "backup", "Backup",
+            True, 500, "snap", "2026-07-16T00:00:00Z", "ready",
+        ))
+        self.assertTrue(self.source_row("opencode-backup")["enabled"])
+        opencode_usage.import_opencode_source(self.unibase, self.source_row("opencode-backup"))
+
+    def test_wal_update_outranks_the_older_payload_another_enabled_source_holds(self):
+        # With a second holder the stale active row is neither missing nor
+        # orphaned, so only the write layer's own change report can fix it.
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.import_live()
+        self.add_enabled_backup_holding("m1", 5)
+        self.assertEqual(self.inputs(), [5])
+        mtime = self.main_file_mtime()
+
+        self.add_session_message("m1", session_message_data(input_tokens=9), updated=T0 + 10_000)
+        self.assertEqual(self.main_file_mtime(), mtime, "precondition: the write must stay in the WAL")
+        self.import_live()
+
+        self.assertEqual(self.inputs(), [9])
+
+    def test_parser_change_reprojects_a_stale_row_another_enabled_source_keeps_alive(self):
+        self.add_session_message("m1", session_message_data(input_tokens=5), updated=T0)
+        self.import_live()
+        self.add_enabled_backup_holding("m1", 5)
+        self.add_session_message("m1", session_message_data(input_tokens=9), updated=T0 + 10_000)
+        self.add_session_message("m2", session_message_data(input_tokens=7), updated=T0 + 60 * MINUTE)
+        self.import_live()
+        self.assertEqual(self.inputs(), [7, 9])
+        # Damage from before the fix: live moved on to the new payload, but the
+        # active row still shows the old one, which the backup keeps alive.
+        key = unibase.stable_id("opencode", "message", "m1")
+        with self.unibase.connect() as conn:
+            superseded = conn.execute(
+                "select event_variant_id from event_variants where provider = 'opencode' and event_key = ? and input_tokens = 5",
+                (key,),
+            ).fetchone()[0]
+            conn.execute(
+                "update active_events set event_variant_id = ?, input_tokens = 5 where provider = 'opencode' and event_key = ?",
+                (superseded, key),
+            )
+            conn.execute(
+                "update canonical_events set selected_variant_id = ? where provider = 'opencode' and event_key = ?",
+                (superseded, key),
+            )
+            conn.execute(
+                "update source_files set parser_version = ? where source_id = 'opencode-live'",
+                (opencode_usage.PARSER_VERSION - 1,),
+            )
+            conn.commit()
+        self.assertEqual(self.inputs(), [5, 7])
+
+        self.import_live()
+
+        self.assertEqual(self.inputs(), [7, 9])
+        self.assert_projection_consistent()
 
 
 if __name__ == "__main__":

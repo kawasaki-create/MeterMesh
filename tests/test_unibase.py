@@ -577,5 +577,106 @@ class UnibaseFoundationTests(unittest.TestCase):
         self.assertIn("cursor:", cursor)
 
 
+class OccurrenceChangeTrackingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.db = unibase.Unibase(self.root / "unibase.sqlite3")
+        for name, kind, priority in (("live", "live", 1000), ("mirror", "normalized_backup", 500)):
+            self.db.register_source(unibase.DiscoveredSource(
+                name, "opencode", kind, self.root, name, name, True, priority, None, None, "ready",
+            ))
+        self.file_id = self.db.upsert_source_file("live", "file:safe", "opencode_sqlite", size=1, mtime_ns=1)
+
+    def event(self, key, tokens):
+        return {
+            "provider": "opencode", "event_key": key, "stream_key": "stream-1",
+            "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
+            "model": "model-test", "native_provider_id": "opencode-go", "semantics": "opencode_recorded",
+            "classification": "usage_update", "input_tokens": tokens, "cache_read_tokens": 0,
+            "cache_write_tokens": 0, "output_tokens": 1, "reasoning_tokens": 0,
+            "cost_usd": None, "cost_kind": "unavailable",
+        }
+
+    def replace(self, events, source_keys, scan_generation):
+        return self.db.replace_source_event_updates(
+            "live", self.file_id, "opencode", events, set(source_keys), scan_generation
+        )
+
+    def occurrences(self):
+        with self.db.connect(readonly=True) as conn:
+            return sorted(tuple(row) for row in conn.execute("select * from event_occurrences"))
+
+    def set_enabled(self, source_id, enabled):
+        with self.db.connect() as conn:
+            conn.execute("update sources set enabled = ? where source_id = ?", (int(enabled), source_id))
+            conn.commit()
+
+    def test_replace_source_event_updates_reports_only_real_changes(self):
+        both = {("opencode", "a"), ("opencode", "b")}
+        self.assertEqual(self.replace([self.event("a", 1), self.event("b", 2)], {"a", "b"}, 1), both)
+        stored = self.occurrences()
+
+        self.assertEqual(self.replace([self.event("a", 1), self.event("b", 2)], {"a", "b"}, 2), set())
+        self.assertEqual(self.occurrences(), stored, "an identical re-read keeps its scan_generation")
+        self.assertEqual(self.replace([self.event("b", 9)], {"a", "b"}, 3), {("opencode", "b")})
+        self.assertEqual(self.replace([self.event("c", 3)], {"b", "c"}, 4), {("opencode", "a"), ("opencode", "c")})
+        self.assertEqual(self.replace([], {"b", "c"}, 5), set())
+        self.assertEqual(self.replace([self.event("b", 2)], {"b", "c"}, 6), {("opencode", "b")})
+        # A re-read key the source listing does not name is kept, and is not a change.
+        self.assertEqual(self.replace([self.event("c", 3)], {"b"}, 7), set())
+        self.assertEqual(
+            sorted((row[1], row[3]) for row in self.occurrences()),
+            [("live", 4), ("live", 6)],
+        )
+
+    def test_unprojected_source_event_keys_reports_missing_and_orphaned_rows_only(self):
+        self.replace([self.event("a", 1), self.event("b", 2)], {"a", "b"}, 1)
+        self.assertEqual(
+            self.db.unprojected_source_event_keys("live", "opencode"), {("opencode", "a"), ("opencode", "b")}
+        )
+        self.db.rebuild_active_events()
+        self.assertEqual(self.db.unprojected_source_event_keys("live", "opencode"), set())
+
+        # The occurrence moved to a new variant without a rebuild: the active row is orphaned.
+        self.replace([self.event("a", 7)], {"a", "b"}, 2)
+        self.assertEqual(self.db.unprojected_source_event_keys("live", "opencode"), {("opencode", "a")})
+
+        # A disabled source is never reported; its events must stay inactive.
+        self.set_enabled("live", False)
+        self.assertEqual(self.db.unprojected_source_event_keys("live", "opencode"), set())
+        self.set_enabled("live", True)
+
+        generation = self.db.rebuild_active_events(self.db.unprojected_source_event_keys("live", "opencode"))
+        self.assertEqual(self.db.unprojected_source_event_keys("live", "opencode"), set())
+        self.assertEqual(
+            {row["event_key"]: (row["input_tokens"], row["generation"]) for row in self.db.active_event_rows("opencode")},
+            {"a": (7, generation), "b": (2, generation - 1)},
+        )
+
+    def test_active_row_won_by_another_enabled_source_is_not_reported(self):
+        self.replace([self.event("a", 1)], {"a"}, 1)
+        self.db.add_event("mirror", None, self.event("a", 5), 1)
+        self.set_enabled("live", False)
+        self.db.rebuild_active_events()
+        self.assertEqual(self.db.active_event_rows("opencode")[0]["input_tokens"], 5)
+
+        self.assertEqual(self.db.unprojected_source_event_keys("mirror", "opencode"), set())
+        self.assertEqual(self.db.unprojected_source_event_keys("live", "opencode"), set())
+
+    def test_active_row_kept_alive_only_by_a_disabled_source_is_reported(self):
+        self.replace([self.event("a", 1)], {"a"}, 1)
+        self.db.add_event("mirror", None, self.event("a", 1), 1)
+        self.db.rebuild_active_events()
+        self.set_enabled("mirror", False)
+
+        # Live moves to a new payload without a rebuild; only the disabled
+        # mirror still holds the variant the active row points at.
+        self.replace([self.event("a", 7)], {"a"}, 2)
+
+        self.assertEqual(self.db.unprojected_source_event_keys("live", "opencode"), {("opencode", "a")})
+
+
 if __name__ == "__main__":
     unittest.main()

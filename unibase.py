@@ -987,6 +987,30 @@ class Unibase:
         event: dict,
         scan_generation: int,
     ) -> int:
+        variant_id = self._upsert_event_variant_conn(conn, event)
+        self._upsert_event_occurrence_conn(conn, variant_id, source_id, source_file_id, scan_generation)
+        return variant_id
+
+    @staticmethod
+    def _upsert_event_occurrence_conn(
+        conn: sqlite3.Connection,
+        variant_id: int,
+        source_id: str,
+        source_file_id: int | None,
+        scan_generation: int,
+    ) -> None:
+        conn.execute(
+            """
+            insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation)
+            values (?, ?, ?, ?)
+            on conflict(event_variant_id, source_id, source_file_id)
+            do update set scan_generation = excluded.scan_generation
+            """,
+            (variant_id, source_id, source_file_id, scan_generation),
+        )
+
+    def _upsert_event_variant_conn(self, conn: sqlite3.Connection, event: dict) -> int:
+        """Store the payload variant and its canonical row; never touches occurrences."""
         provider = str(event["provider"])
         event_key = str(event["event_key"])
         payload = {
@@ -1056,15 +1080,6 @@ class Unibase:
             ).fetchone()[0]
         )
         conn.execute(
-            """
-            insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation)
-            values (?, ?, ?, ?)
-            on conflict(event_variant_id, source_id, source_file_id)
-            do update set scan_generation = excluded.scan_generation
-            """,
-            (variant_id, source_id, source_file_id, scan_generation),
-        )
-        conn.execute(
             "insert into canonical_events(provider, event_key) values (?, ?) on conflict(provider, event_key) do nothing",
             (provider, event_key),
         )
@@ -1119,21 +1134,36 @@ class Unibase:
         active_event_keys: set[str],
         scan_generation: int,
     ) -> set[tuple[str, str]]:
+        """Make this source's occurrences match the re-read `events`; return the keys that changed.
+
+        A key is returned only when what this source holds for it really differs
+        after the call: a new key, a different payload variant, or a key that
+        left the source (stored, not re-read, and absent from
+        `active_event_keys`). A re-read row whose variant is already stored is
+        left untouched, scan_generation included, so an idle rescan returns an
+        empty set. Callers must rebuild active_events for every returned key.
+        """
         event_list = list(events)
-        updated_keys = {str(event["event_key"]) for event in event_list}
         with self.connect() as conn:
             conn.execute("begin immediate")
-            existing = conn.execute(
+            stored: dict[str, set[tuple[int, int | None]]] = {}
+            for row in conn.execute(
                 """
-                select distinct ev.event_key
+                select ev.event_key, eo.event_variant_id, eo.source_file_id
                 from event_occurrences eo
                 join event_variants ev on ev.event_variant_id = eo.event_variant_id
                 where eo.source_id = ? and ev.provider = ?
                 """,
                 (source_id, provider),
-            ).fetchall()
-            keys_to_remove = updated_keys | {row["event_key"] for row in existing if row["event_key"] not in active_event_keys}
-            for event_key in keys_to_remove:
+            ).fetchall():
+                stored.setdefault(str(row["event_key"]), set()).add((int(row["event_variant_id"]), row["source_file_id"]))
+            wanted: dict[str, set[tuple[int, int | None]]] = {}
+            for event in event_list:
+                variant_id = self._upsert_event_variant_conn(conn, event)
+                wanted.setdefault(str(event["event_key"]), set()).add((variant_id, source_file_id))
+            rewritten = {event_key for event_key, occurrences in wanted.items() if stored.get(event_key) != occurrences}
+            removed = {event_key for event_key in stored if event_key not in wanted and event_key not in active_event_keys}
+            for event_key in sorted(removed | (rewritten & stored.keys())):
                 conn.execute(
                     """
                     delete from event_occurrences
@@ -1143,9 +1173,43 @@ class Unibase:
                     """,
                     (source_id, provider, event_key),
                 )
-            for event in event_list:
-                self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        return {(provider, str(event_key)) for event_key in keys_to_remove | updated_keys}
+            for event_key in sorted(rewritten):
+                for variant_id, file_id in sorted(wanted[event_key]):
+                    self._upsert_event_occurrence_conn(conn, variant_id, source_id, file_id, scan_generation)
+        return {(provider, event_key) for event_key in removed | rewritten}
+
+    def unprojected_source_event_keys(self, source_id: str, provider: str) -> set[tuple[str, str]]:
+        """Keys this enabled source holds whose active_events row is missing or orphaned.
+
+        Every key with an occurrence from an enabled source must have an
+        active_events row, and that row must point at a variant some enabled
+        source still holds. A key that breaks either rule had its occurrences
+        written without a rebuild; rebuilding exactly these keys repairs it.
+        Returns an empty set for a disabled source and for a consistent one.
+        """
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                """
+                select distinct ev.provider, ev.event_key
+                from event_occurrences eo
+                join sources s on s.source_id = eo.source_id and s.enabled = 1
+                join event_variants ev on ev.event_variant_id = eo.event_variant_id
+                join canonical_events ce on ce.provider = ev.provider and ce.event_key = ev.event_key
+                left join active_events ae on ae.canonical_event_id = ce.canonical_event_id
+                where eo.source_id = ? and ev.provider = ?
+                  and (
+                      ae.canonical_event_id is null
+                      or not exists (
+                          select 1
+                          from event_occurrences kept
+                          join sources ks on ks.source_id = kept.source_id and ks.enabled = 1
+                          where kept.event_variant_id = ae.event_variant_id
+                      )
+                  )
+                """,
+                (source_id, provider),
+            ).fetchall()
+        return {(str(row["provider"]), str(row["event_key"])) for row in rows}
 
     def register_content_blob(self, sha256: str, size: int, provider: str, parser_version: int) -> tuple[int, bool]:
         with self.connect() as conn:

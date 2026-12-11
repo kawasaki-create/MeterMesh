@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -93,6 +94,79 @@ class ContinuousMirrorRefreshTests(unittest.TestCase):
         self.refresh()
 
         self.assertEqual(len(self.db.active_event_rows("claude")), 1)
+
+
+def opencode_message(input_tokens):
+    return json.dumps({
+        "time": {"created": 1784203199000, "completed": 1784203200000},
+        "model": {"id": "deepseek-test", "providerID": "opencode-go"},
+        "tokens": {"input": input_tokens, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        "cost": None,
+    })
+
+
+class ContinuousOpenCodeMirrorTests(unittest.TestCase):
+    """A mirrored opencode.db is in WAL mode too: rows can arrive in opencode.db-wal
+    while the main file keeps its mtime. Each refresh must still project them."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        root = Path(self.temp_dir.name)
+        self.mirror_root = root / "mirror" / "opencode"
+        self.mirror_root.mkdir(parents=True)
+        self.source_db = self.mirror_root / "opencode.db"
+        self.source_conn = sqlite3.connect(self.source_db)
+        self.addCleanup(self.source_conn.close)
+        self.source_conn.execute("pragma journal_mode = wal")
+        self.source_conn.execute("pragma wal_autocheckpoint = 0")
+        self.source_conn.execute(
+            """
+            create table session_message(
+                id text primary key, session_id text not null, type text not null, seq integer,
+                time_created integer not null, time_updated integer not null, data text not null
+            )
+            """
+        )
+        self.source_conn.commit()
+        self.unibase_path = root / "metermesh" / "unibase.sqlite3"
+        self.db = unibase.Unibase(self.unibase_path)
+        self.db.register_source(unibase.DiscoveredSource(
+            "opencode-mirror", "opencode", "normalized_backup", self.mirror_root, "mirror",
+            "Mac (Syncthing mirror)", True, 500, "mac-mirror", "2026-07-16T00:00:00Z", "ready",
+            continuous=True,
+        ))
+
+    def write(self, message_id, input_tokens, updated):
+        self.source_conn.execute(
+            "insert or replace into session_message(id, session_id, type, time_created, time_updated, data) values (?, 's', 'assistant', ?, ?, ?)",
+            (message_id, updated - 1000, updated, opencode_message(input_tokens)),
+        )
+        self.source_conn.commit()
+
+    def refresh(self):
+        with patch.object(dashboard_api, "register_default_sources"):
+            dashboard_api.refresh_enabled_sources(self.unibase_path)
+
+    def generation(self):
+        return int(self.db.settings()["generation"])
+
+    def test_wal_only_rows_in_a_continuous_opencode_mirror_become_active(self):
+        start = 1784203200000
+        self.write("m1", 5, start)
+        self.refresh()
+        mtime = self.source_db.stat().st_mtime_ns
+        generation = self.generation()
+
+        self.write("m2", 6, start + 10 * 60 * 1000)
+        self.write("m1", 9, start + 11 * 60 * 1000)
+        self.assertEqual(self.source_db.stat().st_mtime_ns, mtime, "precondition: the writes must stay in the WAL")
+        self.refresh()
+
+        self.assertEqual(sorted(row["input_tokens"] for row in self.db.active_event_rows("opencode")), [6, 9])
+        self.assertEqual(self.generation(), generation + 1)
+        self.refresh()
+        self.assertEqual(self.generation(), generation + 1)
 
 
 if __name__ == "__main__":

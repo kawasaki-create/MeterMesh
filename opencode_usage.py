@@ -409,13 +409,23 @@ def import_opencode_source(
             content_hash=file_identity,
             change_cursor=json.dumps(cursor),
         )
-        source_changed = bool(
-            previous is None
-            or replaced
-            or force_full_scan
-            or stat.st_mtime_ns != int(previous["mtime_ns"])
-            or any(event_key not in all_event_keys for event_key in existing_keys)
-        )
+        # OpenCode commits into opencode.db-wal, so the main file's mtime says
+        # nothing about whether this scan stored something new: never gate the
+        # rebuild on it. Rebuild every key whose occurrences this scan changed.
+        dirty_event_keys = set(dirty_event_keys)
+        # Self-heal: a key this source holds without a usable active row (scans
+        # before this fix dropped WAL-only rows) is rebuilt too. The cursor never
+        # re-reads such a row, so nothing else would notice it.
+        dirty_event_keys.update(unibase.unprojected_source_event_keys(source_id, "opencode"))
+        if force_full_scan or parser_changed:
+            # Resync, stale-source recovery and the one rescan after a parser
+            # bump are the full repair path: re-project every key this source
+            # holds, changed or not. This also repairs what the self-heal
+            # cannot see: an active row left on a superseded variant that
+            # another enabled source still holds.
+            dirty_event_keys.update(
+                ("opencode", event_key) for event_key in unibase.source_event_keys(source_id, "opencode")
+            )
         retained_paths = {relative_path}
         if non_destructive:
             retained_paths.update(unibase.source_file_keys(source_id))
@@ -424,7 +434,7 @@ def import_opencode_source(
             scan_generation,
             retained_paths,
             rebuild_active=False,
-            dirty_event_keys=dirty_event_keys if source_changed else (),
+            dirty_event_keys=dirty_event_keys,
             complete=not non_destructive,
         )
         active = unibase.active_event_rows("opencode")
