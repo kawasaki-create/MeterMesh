@@ -13,6 +13,7 @@
 - Attributed Codex usage to the model of the turn that produced it instead of the session's most recent model.
 - Fixed Data Health taking 10 seconds or more to open for Claude when the index holds conflicts.
 - Stopped reporting a Claude message that was copied into a resumed or forked session as an index conflict. Its usage was already counted once; only copies that disagree on the model are still reported.
+- Fixed the Total and Cost columns of Models, and the last columns of Daily Breakdown, being hidden on screens narrower than about 1700px. Below 1420px the two panels are stacked.
 
 ## 2.2.3 - 2026-08-09
 

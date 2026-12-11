@@ -726,7 +726,8 @@ h2.section-title {
 
 .tables {
   display: grid;
-  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  /* Matches the width each table needs, so both fit down to the stacking breakpoint. */
+  grid-template-columns: minmax(0, 0.89fr) minmax(0, 1fr);
   gap: 16px;
   align-items: start;
   margin-top: 16px;
@@ -803,7 +804,7 @@ h2.section-title {
 }
 
 .usage-table-block {
-  padding: 16px 18px 12px;
+  padding: 16px 12px 12px;
 }
 
 .usage-table-block h3 {
@@ -824,21 +825,17 @@ h2.section-title {
 }
 
 .usage-data-table {
-  font-size: 11.5px;
-}
-
-.daily-usage-table {
-  min-width: 720px;
+  min-width: 0;
+  font-size: 11px;
 }
 
 .models-table {
-  min-width: 820px;
   font-size: 10px;
 }
 
 .usage-data-table th,
 .usage-data-table td {
-  padding: 9px 8px;
+  padding: 9px 6px;
   white-space: nowrap;
 }
 
@@ -857,8 +854,6 @@ h2.section-title {
 
 .models-table th:first-child,
 .models-table .model-row > td:first-child {
-  width: 156px;
-  min-width: 156px;
   position: sticky;
   left: 0;
   z-index: 1;
@@ -868,8 +863,8 @@ h2.section-title {
 
 .models-table th,
 .models-table td {
-  padding-right: 5px;
-  padding-left: 5px;
+  padding-right: 4px;
+  padding-left: 4px;
 }
 
 .model-name {
@@ -883,7 +878,6 @@ h2.section-title {
 }
 
 .share-cell {
-  min-width: 92px;
   position: sticky;
   right: 0;
   z-index: 1;
@@ -908,9 +902,9 @@ h2.section-title {
 
 .share-meter {
   display: grid;
-  grid-template-columns: minmax(48px, 1fr) auto;
+  grid-template-columns: minmax(24px, 1fr) auto;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
 }
 
 .share-track {
@@ -931,7 +925,7 @@ h2.section-title {
 }
 
 .share-value {
-  min-width: 38px;
+  min-width: 32px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   text-align: right;
@@ -2995,6 +2989,12 @@ tbody tr:hover td {
 
 .tone-green { color: var(--green); }
 
+@media (max-width: 1420px) {
+  .tables {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 1180px) {
   .metric-secondary-row {
     grid-template-columns: minmax(0, 1.9fr) minmax(250px, 1fr);
@@ -3054,10 +3054,6 @@ tbody tr:hover td {
   }
 
   .metric-secondary-row {
-    grid-template-columns: 1fr;
-  }
-
-  .tables {
     grid-template-columns: 1fr;
   }
 
