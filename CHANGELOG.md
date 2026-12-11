@@ -6,6 +6,7 @@
 - Bumped the OpenCode parser version to force one full rescan and backfill previously missing v2 messages.
 - Fixed OpenCode usage going missing from the dashboard when new or updated messages were read through OpenCode's write-ahead log before the main database file changed. Every scan now re-projects exactly the events it changed, an idle scan no longer touches the index, and events left out by earlier versions are restored automatically on the next OpenCode scan.
 - Fixed the live Codex source being re-read in full on every refresh, and shown as an error, when the Codex state database still lists a session whose rollout file is gone. Usage already indexed for such a session is kept until Codex drops it from its state; only an unreadable state database is still treated as an incomplete inventory.
+- Fixed Reset Unibase reporting a failure on Windows after the rebuilt index had already been published, and leaving its staging copy behind: the staging database is now closed before it is removed, and a staging file that cannot be removed no longer fails the operation.
 
 ## 2.2.3 - 2026-08-09
 

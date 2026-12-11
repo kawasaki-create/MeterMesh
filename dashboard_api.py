@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import html
@@ -2472,6 +2473,16 @@ def _checkpoint_database(path: Path) -> None:
         conn.execute("pragma wal_checkpoint(truncate)")
 
 
+def _remove_staging_files(staging_path: Path) -> None:
+    # Best effort: a staging file that cannot be removed must neither turn a
+    # published reindex into a failure nor hide the error that stopped one.
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            Path(str(staging_path) + suffix).unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"[MeterMesh] staging cleanup skipped: {exc.__class__.__name__}", flush=True)
+
+
 def resync_worker(
     main_path: Path,
     operation_id: str,
@@ -2556,17 +2567,19 @@ def reset_worker(
         )
         _checkpoint_database(staging_path)
         with OPERATION_LOCKS.acquire("maintenance"):
-            with sqlite3.connect(staging_path) as source_conn, sqlite3.connect(main_path) as destination:
+            # `with connection` only ends the transaction. Close both explicitly:
+            # Windows cannot delete the staging file while a handle is open.
+            with (
+                contextlib.closing(sqlite3.connect(staging_path)) as source_conn,
+                contextlib.closing(sqlite3.connect(main_path)) as destination,
+            ):
                 source_conn.backup(destination)
-        staging_path.unlink(missing_ok=True)
-        for suffix in ("-wal", "-shm"):
-            Path(str(staging_path) + suffix).unlink(missing_ok=True)
+        _remove_staging_files(staging_path)
     except Exception as exc:  # noqa: BLE001
         try:
             main.update_operation(operation_id, state="failed", error=exc)
         finally:
-            if staging_path.exists():
-                staging_path.unlink()
+            _remove_staging_files(staging_path)
 
 
 def heatmap_days(

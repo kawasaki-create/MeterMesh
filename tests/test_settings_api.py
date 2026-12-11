@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -23,7 +24,7 @@ class SettingsApiTests(unittest.TestCase):
         self.db = unibase.Unibase(self.path)
         self.codex_root = self.root / ".codex"
         (self.codex_root / "sessions").mkdir(parents=True)
-        with sqlite3.connect(self.codex_root / "state_5.sqlite") as conn:
+        with contextlib.closing(sqlite3.connect(self.codex_root / "state_5.sqlite")) as conn, conn:
             conn.execute("create table threads (id text primary key, rollout_path text, model text)")
         self.db.register_source(unibase.DiscoveredSource(
             "codex-live", "codex", "live", self.codex_root, "live", "Live Codex",
@@ -457,7 +458,7 @@ class SettingsApiTests(unittest.TestCase):
                 },
             },
         )) + "\n", encoding="utf-8")
-        with sqlite3.connect(self.codex_root / "state_5.sqlite") as conn:
+        with contextlib.closing(sqlite3.connect(self.codex_root / "state_5.sqlite")) as conn, conn:
             conn.execute("insert into threads values (?, ?, ?)", ("session-test", str(rollout), "gpt-test"))
         self.db.update_settings(1, True)
         status, _ = self.request("/api/unibase/reset", "POST", {"confirmation": "wrong"})
@@ -478,6 +479,35 @@ class SettingsApiTests(unittest.TestCase):
     def test_staging_reindex_succeeds_and_status_is_pollable(self):
         operation_id = self.db.create_operation("reset")
         dashboard_api.reset_worker(self.path, operation_id)
+
+        status = unibase.Unibase(self.path).operation_status(operation_id)
+        self.assertEqual(status["operation"]["state"], "succeeded")
+        self.assertTrue(unibase.Unibase(self.path).integrity_check())
+
+    def test_reindex_leaves_no_staging_files_after_success_or_failure(self):
+        for codex_state_db, expected in ((None, "succeeded"), (self.codex_root / "missing.sqlite", "failed")):
+            with self.subTest(expected=expected):
+                operation_id = self.db.create_operation("reset")
+
+                dashboard_api.reset_worker(self.path, operation_id, codex_state_db=codex_state_db)
+
+                status = unibase.Unibase(self.path).operation_status(operation_id)
+                self.assertEqual(status["operation"]["state"], expected)
+                self.assertEqual([path.name for path in self.path.parent.glob(".*.staging*")], [])
+
+    def test_reindex_stays_succeeded_when_staging_cleanup_fails(self):
+        # The index is already published at that point; a staging file that
+        # is still locked (as on Windows) must not report the reindex as failed.
+        operation_id = self.db.create_operation("reset")
+        real_unlink = Path.unlink
+
+        def locked_staging(path, *args, **kwargs):
+            if ".staging" in path.name:
+                raise PermissionError("staging file is in use")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", locked_staging):
+            dashboard_api.reset_worker(self.path, operation_id)
 
         status = unibase.Unibase(self.path).operation_status(operation_id)
         self.assertEqual(status["operation"]["state"], "succeeded")
