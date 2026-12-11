@@ -27,18 +27,29 @@ def message_data(*, provider="openai", model="gpt-test", completed=1784203200000
     return data
 
 
-def create_database(path):
+def session_message_data(*, provider="opencode-go", model="deepseek-test", completed=1784203200000, input_tokens=0, output=0, reasoning=0, cache_read=0, cache_write=0, cost=None):
+    # OpenCode v2 shape: no `role`, provider/model under `model`, content parts.
+    return {
+        "time": {"created": completed - 1000, "streamed": completed - 500, "completed": completed},
+        "agent": "build",
+        "model": {"id": model, "providerID": provider, "variant": "high"},
+        "tokens": {
+            "input": input_tokens,
+            "output": output,
+            "reasoning": reasoning,
+            "cache": {"read": cache_read, "write": cache_write},
+        },
+        "cost": cost,
+        "content": [{"type": "text", "text": "private response text"}],
+        "snapshot": {"start": "private-snapshot"},
+    }
+
+
+def create_database(path, *, legacy=True):
     conn = sqlite3.connect(path)
     conn.execute("pragma journal_mode = wal")
-    conn.executescript(
+    statements = [
         """
-        create table message(
-            id text primary key,
-            session_id text not null,
-            time_created integer not null,
-            time_updated integer not null,
-            data text not null
-        );
         create table session(
             id text primary key,
             title text,
@@ -54,11 +65,45 @@ def create_database(path):
         create table credential(id text, token text);
         create table part(id text, data text);
         """
+    ]
+    if legacy:
+        statements.insert(
+            0,
+            """
+            create table message(
+                id text primary key,
+                session_id text not null,
+                time_created integer not null,
+                time_updated integer not null,
+                data text not null
+            );
+            """,
+        )
+    conn.executescript("".join(statements))
+    return conn
+
+
+def create_v2_database(path, *, legacy=True):
+    conn = create_database(path, legacy=legacy)
+    conn.executescript(
+        """
+        create table session_message(
+            id text primary key,
+            session_id text not null,
+            type text not null,
+            seq integer,
+            time_created integer not null,
+            time_updated integer not null,
+            data text not null
+        );
+        """
     )
     return conn
 
 
-class OpenCodeUsageTests(unittest.TestCase):
+class _OpenCodeImportTest(unittest.TestCase):
+    source_factory = staticmethod(create_database)
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
@@ -66,7 +111,7 @@ class OpenCodeUsageTests(unittest.TestCase):
         self.data_dir = self.root / "opencode"
         self.data_dir.mkdir()
         self.db_path = self.data_dir / "opencode.db"
-        self.source_conn = create_database(self.db_path)
+        self.source_conn = self.source_factory(self.db_path)
         self.addCleanup(self.close_source)
         self.unibase = unibase.Unibase(self.root / "metermesh" / "unibase.sqlite3")
         self.source = unibase.DiscoveredSource(
@@ -91,6 +136,15 @@ class OpenCodeUsageTests(unittest.TestCase):
         )
         self.source_conn.commit()
 
+    def add_session_message(self, message_id, data, *, session_id="private-session", updated=1784203200000, kind="assistant"):
+        self.source_conn.execute(
+            "insert or replace into session_message(id, session_id, type, time_created, time_updated, data) values (?, ?, ?, ?, ?, ?)",
+            (message_id, session_id, kind, updated - 1000, updated, json.dumps(data)),
+        )
+        self.source_conn.commit()
+
+
+class OpenCodeUsageTests(_OpenCodeImportTest):
     def test_extracts_usage_and_recorded_cost_without_private_content(self):
         self.add_message("message-1", message_data(input_tokens=10, output=4, reasoning=2, cache_read=3, cache_write=5, cost=0.42))
         self.source_conn.execute("insert into account values ('account-1', 'private@example.test')")
@@ -232,6 +286,110 @@ class OpenCodeUsageTests(unittest.TestCase):
             opencode_usage.resolve_opencode_db(None, {"OPENCODE_USAGE_DB": "/tmp/env.db"}),
             Path("/tmp/env.db"),
         )
+
+
+class OpenCodeV2MigrationTests(_OpenCodeImportTest):
+    source_factory = staticmethod(create_v2_database)
+
+    def test_same_message_in_both_tables_is_deduplicated_and_prefers_v2(self):
+        self.add_message("shared-message", message_data(input_tokens=10, cost=0.1))
+        self.add_session_message("shared-message", session_message_data(input_tokens=99, output=3, cost=0.2))
+
+        result = self.import_source()
+        events = self.unibase.active_event_rows("opencode")
+
+        self.assertEqual(result["events"], 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["input_tokens"], 99)
+        self.assertEqual(events[0]["output_tokens"], 3)
+        self.assertEqual(events[0]["cost_usd"], 0.2)
+
+    def test_v2_only_messages_are_counted_alongside_legacy_rows(self):
+        self.add_message("legacy-message", message_data(input_tokens=10))
+        self.add_session_message("v2-message", session_message_data(provider="opencode-go", input_tokens=20), updated=1784203300000)
+
+        result = self.import_source()
+        events = self.unibase.active_event_rows("opencode")
+
+        self.assertEqual(result["events"], 2)
+        self.assertEqual(
+            sorted((row["native_provider_id"], row["input_tokens"]) for row in events),
+            [("openai", 10), ("opencode-go", 20)],
+        )
+
+
+class OpenCodeV2OnlyTests(_OpenCodeImportTest):
+    source_factory = staticmethod(lambda path: create_v2_database(path, legacy=False))
+
+    def test_imports_opencode_go_usage_without_legacy_message_table(self):
+        self.add_session_message(
+            "go-message",
+            session_message_data(provider="opencode-go", model="deepseek-v4.1-flash", input_tokens=120, output=30, reasoning=7, cache_read=900, cache_write=2, cost=0.015),
+        )
+
+        result = self.import_source()
+        event = self.unibase.active_event_rows("opencode")[0]
+
+        self.assertEqual(result["events"], 1)
+        self.assertEqual(event["native_provider_id"], "opencode-go")
+        self.assertEqual(event["model"], "deepseek-v4.1-flash")
+        self.assertEqual(event["input_tokens"], 120)
+        self.assertEqual(event["output_tokens"], 30)
+        self.assertEqual(event["reasoning_tokens"], 7)
+        self.assertEqual(event["cache_read_tokens"], 900)
+        self.assertEqual(event["cache_write_tokens"], 2)
+        self.assertEqual(event["cost_usd"], 0.015)
+        self.assertEqual(event["cost_kind"], "recorded")
+
+    def test_ignores_non_assistant_and_zero_token_rows(self):
+        self.add_session_message("user-message", session_message_data(input_tokens=50), kind="user")
+        self.add_session_message("synthetic-message", session_message_data(input_tokens=50), kind="synthetic")
+        self.add_session_message("idle-message", session_message_data(input_tokens=0, output=0))
+        self.add_session_message("usage-message", session_message_data(input_tokens=5), kind="assistant", updated=1784203300000)
+
+        result = self.import_source()
+
+        self.assertEqual(result["events"], 1)
+        self.assertEqual(self.unibase.active_event_rows("opencode")[0]["input_tokens"], 5)
+
+    def test_deleted_and_updated_messages_are_reconciled(self):
+        self.add_session_message("keep-message", session_message_data(input_tokens=5), updated=1784203200000)
+        self.add_session_message("drop-message", session_message_data(input_tokens=6), updated=1784203210000)
+        self.import_source()
+        self.assertEqual(len(self.unibase.active_event_rows("opencode")), 2)
+
+        self.add_session_message("keep-message", session_message_data(input_tokens=9), updated=1784203220000)
+        self.source_conn.execute("delete from session_message where id = 'drop-message'")
+        self.source_conn.commit()
+        self.import_source()
+
+        events = self.unibase.active_event_rows("opencode")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["input_tokens"], 9)
+
+    def test_private_content_is_not_stored(self):
+        self.add_session_message("go-message", session_message_data(input_tokens=10, cost=0.01))
+
+        self.import_source()
+
+        with self.unibase.connect(readonly=True) as conn:
+            dump = " ".join(str(value) for row in conn.execute("select * from event_variants") for value in row)
+        for secret in ("private response text", "private-snapshot", "private-session", "go-message"):
+            self.assertNotIn(secret, dump)
+
+    def test_unknown_v2_schema_marks_source_stale(self):
+        self.add_session_message("go-message", session_message_data(input_tokens=5))
+        self.import_source()
+        self.source_conn.close()
+        self.source_conn = sqlite3.connect(self.db_path)
+        self.source_conn.execute("alter table session_message rename to session_message_old")
+        self.source_conn.commit()
+
+        with self.assertRaises(RuntimeError):
+            self.import_source()
+
+        self.assertEqual(len(self.unibase.active_event_rows("opencode")), 1)
+        self.assertTrue(self.unibase.sources("opencode")[0]["stale"])
 
 
 if __name__ == "__main__":

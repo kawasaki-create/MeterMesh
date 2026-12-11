@@ -40,6 +40,11 @@ OpenCode: $XDG_DATA_HOME/opencode/opencode.db
           or ~/.local/share/opencode/opencode.db
 ```
 
+For OpenCode, MeterMesh reads both the legacy `message` table and the v2
+`session_message` table, so subscriptions and providers recorded only by newer
+OpenCode builds — such as OpenCode Go (`opencode-go`) — are included. During a
+migration both tables can hold the same message; it is counted once.
+
 For the live Codex source, MeterMesh also imports valid absolute rollout paths registered in `state_5.sqlite`. Direct runs automatically include additional Codex profiles such as `~/.codex-work/sessions` without storing their raw paths in Unibase. Docker runs must mount each additional profile at the same absolute path, as described below.
 
 Compatibility overrides:

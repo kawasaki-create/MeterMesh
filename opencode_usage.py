@@ -12,10 +12,13 @@ from pathlib import Path
 from unibase import Unibase, default_opencode_data_dir, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
-PARSER_VERSION = 2
+PARSER_VERSION = 3
 OVERLAP_MILLISECONDS = 5 * 60 * 1000
 REQUIRED_MESSAGE_COLUMNS = {"id", "session_id", "time_created", "time_updated", "data"}
-ALLOWED_READ_TABLES = {"message", "session"}
+# OpenCode v2 moved assistant messages from `message` to `session_message`,
+# which never stores a `role` column; the message kind lives in `type`.
+REQUIRED_SESSION_MESSAGE_COLUMNS = REQUIRED_MESSAGE_COLUMNS | {"type"}
+ALLOWED_READ_TABLES = {"message", "session", "session_message"}
 
 
 def resolve_opencode_db(
@@ -30,27 +33,40 @@ def resolve_opencode_db(
 
 def schema_capabilities(conn: sqlite3.Connection) -> dict:
     tables = {row[0] for row in conn.execute("select name from sqlite_master where type = 'table'")}
-    message_exists = "message" in tables
-    message_columns = {row[1] for row in conn.execute("pragma table_info(message)")} if message_exists else set()
-    session_columns = {row[1] for row in conn.execute("pragma table_info(session)")} if "session" in tables else set()
+    message_columns = _table_columns(conn, tables, "message")
+    session_message_columns = _table_columns(conn, tables, "session_message")
+    session_columns = _table_columns(conn, tables, "session")
     try:
         json_supported = bool(conn.execute("select json_valid('{}')").fetchone()[0])
     except sqlite3.DatabaseError:
         json_supported = False
+    message_ready = REQUIRED_MESSAGE_COLUMNS.issubset(message_columns)
+    session_message_ready = REQUIRED_SESSION_MESSAGE_COLUMNS.issubset(session_message_columns)
     fingerprint_payload = {
         "message": sorted(message_columns),
+        "session_message": sorted(session_message_columns),
         "session": sorted(session_columns),
         "json": json_supported,
         "parser": PARSER_VERSION,
     }
     return {
         **fingerprint_payload,
+        "message_ready": message_ready,
+        "session_message_ready": session_message_ready,
         # A brand-new OpenCode install has an opencode.db with no tables yet —
         # that's "nothing to import", not an incompatible schema.
         "empty": not tables,
-        "compatible": REQUIRED_MESSAGE_COLUMNS.issubset(message_columns) and json_supported,
+        "compatible": json_supported and (message_ready or session_message_ready),
         "fingerprint": hashlib.sha256(json.dumps(fingerprint_payload, sort_keys=True).encode()).hexdigest(),
     }
+
+
+def _table_columns(conn: sqlite3.Connection, tables: set[str], name: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"pragma table_info({name})")} if name in tables else set()
+
+
+def _table_max_time(conn: sqlite3.Connection, table: str) -> int:
+    return int(conn.execute(f"select coalesce(max(time_updated), 0) from {table}").fetchone()[0])
 
 
 def _authorizer(action: int, table: str | None, _column: str | None, _database: str | None, _trigger: str | None) -> int:
@@ -74,6 +90,26 @@ def _epoch_milliseconds(value: object) -> int | None:
     if number < 10_000_000_000:
         return number * 1000
     return number
+
+
+def _row_identity(row: sqlite3.Row) -> str:
+    message_id = str(row["id"] or "").strip()
+    if message_id:
+        return message_id
+    return json.dumps(
+        [
+            row["session_id"],
+            row["time_updated"],
+            row["provider_id"],
+            row["model_id"],
+            row["input_tokens"],
+            row["output_tokens"],
+            row["reasoning_tokens"],
+            row["cache_read_tokens"],
+            row["cache_write_tokens"],
+        ],
+        default=str,
+    )
 
 
 def _event_from_row(row: sqlite3.Row) -> dict | None:
@@ -155,11 +191,53 @@ where json_valid(data) and time_updated >= ?
 order by time_updated, id
 """
 
+# v2 layout: `role` is a `type` column, and provider/model moved under
+# `$.model`. Token and cost payloads are unchanged.
+SESSION_MESSAGE_USAGE_SQL = """
+select
+    id,
+    session_id,
+    time_updated,
+    type role,
+    json_extract(data, '$.model.providerID') provider_id,
+    json_extract(data, '$.model.id') model_id,
+    json_extract(data, '$.time.completed') completed_at,
+    json_extract(data, '$.time.created') created_at,
+    json_extract(data, '$.tokens.input') input_tokens,
+    json_extract(data, '$.tokens.output') output_tokens,
+    json_extract(data, '$.tokens.reasoning') reasoning_tokens,
+    json_extract(data, '$.tokens.cache.read') cache_read_tokens,
+    json_extract(data, '$.tokens.cache.write') cache_write_tokens,
+    json_extract(data, '$.cost') cost
+from session_message
+where json_valid(data) and type = 'assistant' and time_updated >= ?
+order by time_updated, id
+"""
+
 ACTIVE_MESSAGE_IDS_SQL = """
 select id, time_updated
 from message
 where json_valid(data)
   and json_extract(data, '$.role') = 'assistant'
+  and (
+      max(cast(coalesce(json_extract(data, '$.tokens.input'), 0) as integer), 0) > 0
+      or max(cast(coalesce(json_extract(data, '$.tokens.output'), 0) as integer), 0) > 0
+      or max(cast(coalesce(json_extract(data, '$.tokens.reasoning'), 0) as integer), 0) > 0
+      or max(cast(coalesce(json_extract(data, '$.tokens.cache.read'), 0) as integer), 0) > 0
+      or max(cast(coalesce(json_extract(data, '$.tokens.cache.write'), 0) as integer), 0) > 0
+  )
+  and coalesce(
+      json_extract(data, '$.time.completed'),
+      json_extract(data, '$.time.created'),
+      time_updated
+  ) is not null
+"""
+
+ACTIVE_SESSION_MESSAGE_IDS_SQL = """
+select id, time_updated
+from session_message
+where json_valid(data)
+  and type = 'assistant'
   and (
       max(cast(coalesce(json_extract(data, '$.tokens.input'), 0) as integer), 0) > 0
       or max(cast(coalesce(json_extract(data, '$.tokens.output'), 0) as integer), 0) > 0
@@ -208,17 +286,23 @@ def import_opencode_source(
                 except (ValueError, TypeError, json.JSONDecodeError):
                     cursor_time = 0
                     previous_cursor = (0, "")
-            max_source_time = (
-                0 if capabilities["empty"]
-                else int(conn.execute("select coalesce(max(time_updated), 0) from message").fetchone()[0])
+            legacy_ready = bool(capabilities["message_ready"]) and not capabilities["empty"]
+            v2_ready = bool(capabilities["session_message_ready"])
+            max_source_time = max(
+                _table_max_time(conn, "message") if legacy_ready else 0,
+                _table_max_time(conn, "session_message") if v2_ready else 0,
             )
-            active_ids = [] if capabilities["empty"] else conn.execute(ACTIVE_MESSAGE_IDS_SQL).fetchall()
+            active_rows = []
+            if legacy_ready:
+                active_rows.extend(conn.execute(ACTIVE_MESSAGE_IDS_SQL).fetchall())
+            if v2_ready:
+                active_rows.extend(conn.execute(ACTIVE_SESSION_MESSAGE_IDS_SQL).fetchall())
             active_key_times = [
                 (
                     stable_id("opencode", "message", str(row["id"] or "")),
                     _nonnegative_int(row["time_updated"]),
                 )
-                for row in active_ids
+                for row in active_rows
                 if row["id"]
             ]
             existing_keys = unibase.source_event_keys(source_id, "opencode")
@@ -237,13 +321,29 @@ def import_opencode_source(
             )
             if replaced or force_full_scan:
                 cursor_time = 0
-            rows = [] if capabilities["empty"] else conn.execute(MESSAGE_USAGE_SQL, (cursor_time,)).fetchall()
+            # Both layouts can hold the same message while a database migrates,
+            # so merge by message id and let the v2 row win (its token payload is
+            # the authoritative one).
+            rows_by_identity: dict[str, sqlite3.Row] = {}
+            if legacy_ready:
+                for row in conn.execute(MESSAGE_USAGE_SQL, (cursor_time,)).fetchall():
+                    rows_by_identity[_row_identity(row)] = row
+            if v2_ready:
+                for row in conn.execute(SESSION_MESSAGE_USAGE_SQL, (cursor_time,)).fetchall():
+                    rows_by_identity[_row_identity(row)] = row
+            rows = sorted(
+                rows_by_identity.values(),
+                key=lambda row: (_nonnegative_int(row["time_updated"]), str(row["id"] or "")),
+            )
             session_diagnostic = None
             session_columns = set(capabilities["session"])
             aggregate_columns = {
                 "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "cost"
             }
-            if aggregate_columns.issubset(session_columns):
+            # The legacy `session` row only aggregates legacy `message` rows, and
+            # v2's `session_v2` totals are written asynchronously while a response
+            # streams, so neither is a stable oracle once v2 messages are mixed in.
+            if aggregate_columns.issubset(session_columns) and not v2_ready:
                 session_diagnostic = conn.execute(
                     """
                     select coalesce(sum(tokens_input), 0), coalesce(sum(tokens_output), 0),
@@ -281,7 +381,7 @@ def import_opencode_source(
             parsed_events.append(event)
             imported += 1
 
-        all_event_keys = {stable_id("opencode", "message", str(row["id"] or "")) for row in active_ids if row["id"]}
+        all_event_keys = {stable_id("opencode", "message", str(row["id"] or "")) for row in active_rows if row["id"]}
         if non_destructive:
             dirty_event_keys = unibase.add_events(source_id, source_file_id, parsed_events, scan_generation)
         else:

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Read OpenCode v2's `session_message` table in addition to the legacy `message` table, so usage recorded under providers such as OpenCode Go (`opencode-go`) is indexed. Messages present in both tables during migration are deduplicated by message ID with the v2 row taking precedence.
+- Bumped the OpenCode parser version to force one full rescan and backfill previously missing v2 messages.
+
 ## 2.2.3 - 2026-08-09
 
 - Added Codex `archived_sessions` ingestion so archived rollout files remain indexed without leaving the live source in an error state.
