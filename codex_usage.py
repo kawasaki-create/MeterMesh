@@ -225,6 +225,7 @@ def import_codex_source(
     backup_models = {path.name: model for path, model in state_rollouts.items()} if not is_live else {}
 
     inventory: list[tuple[Path, str]] = []
+    missing_external_keys: set[str] = set()
     default_paths = set()
     for path in default_files:
         resolved = path.resolve()
@@ -243,7 +244,11 @@ def import_codex_source(
         file_key = stable_id("codex", "source-file", relative)
         external_key = f"external:{root_key}:{file_key}"
         if not resolved.is_file():
-            state_inventory_complete = False
+            # Codex keeps a thread row after its rollout is deleted or its
+            # volume goes offline, so this is a normal steady state, not an
+            # incomplete inventory. Whatever was already indexed for the
+            # rollout is retained below until the state drops the row.
+            missing_external_keys.add(external_key)
             continue
         inventory.append((resolved, external_key))
 
@@ -343,10 +348,13 @@ def import_codex_source(
                 parser_version=parser_version,
             )
             parsed_files += 1
-        if is_live and not state_inventory_complete:
+        if is_live and (missing_external_keys or not state_inventory_complete):
+            # An unreadable state keeps every external checkpoint; a readable
+            # one keeps only those whose rollout is listed but currently absent.
             seen_paths.extend(
                 key for key in unibase.source_file_keys(source_id, file_kind="codex_rollout")
                 if key.startswith("external:")
+                and (not state_inventory_complete or key in missing_external_keys)
             )
         if non_destructive:
             seen_paths.extend(key for key in unibase.source_file_keys(source_id) if key not in seen_paths)

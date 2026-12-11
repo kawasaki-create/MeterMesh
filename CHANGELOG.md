@@ -5,6 +5,7 @@
 - Read OpenCode v2's `session_message` table in addition to the legacy `message` table, so usage recorded under providers such as OpenCode Go (`opencode-go`) is indexed. Messages present in both tables during migration are deduplicated by message ID with the v2 row taking precedence.
 - Bumped the OpenCode parser version to force one full rescan and backfill previously missing v2 messages.
 - Fixed OpenCode usage going missing from the dashboard when new or updated messages were read through OpenCode's write-ahead log before the main database file changed. Every scan now re-projects exactly the events it changed, an idle scan no longer touches the index, and events left out by earlier versions are restored automatically on the next OpenCode scan.
+- Fixed the live Codex source being re-read in full on every refresh, and shown as an error, when the Codex state database still lists a session whose rollout file is gone. Usage already indexed for such a session is kept until Codex drops it from its state; only an unreadable state database is still treated as an incomplete inventory.
 
 ## 2.2.3 - 2026-08-09
 

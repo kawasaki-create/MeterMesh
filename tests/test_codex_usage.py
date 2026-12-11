@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 import tempfile
@@ -45,7 +46,8 @@ def write_rows(path, rows):
 
 def write_state(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    # `with connection` only commits; close explicitly so Windows can delete the file.
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("create table threads (id text primary key, rollout_path text, model text)")
         conn.executemany("insert into threads values (?, ?, ?)", rows)
 
@@ -213,10 +215,60 @@ class CodexUsageAdapterTests(unittest.TestCase):
         self.import_source()
         self.assertEqual(len(self.unibase.active_event_rows("codex")), 1)
 
-        with sqlite3.connect(state_path) as conn:
+        with contextlib.closing(sqlite3.connect(state_path)) as conn, conn:
             conn.execute("delete from threads")
         self.import_source()
         self.assertEqual(self.unibase.active_event_rows("codex"), [])
+
+    def test_state_row_for_a_deleted_rollout_is_not_an_inventory_error(self):
+        default_path = self.codex_root / "sessions" / "a" / "rollout-default.jsonl"
+        kept_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-kept.jsonl"
+        gone_path = self.root / ".codex-gone" / "sessions" / "c" / "rollout-gone.jsonl"
+        never_indexed_path = self.root / ".codex-gone" / "sessions" / "c" / "rollout-never.jsonl"
+        write_rows(default_path, [session_meta("default"), token("2026-07-16T12:00:00Z", usage(5), rate_limits={"used": 1})])
+        write_rows(kept_path, [session_meta("kept"), token("2026-07-16T12:01:00Z", usage(7), rate_limits={"used": 2})])
+        write_rows(gone_path, [session_meta("gone"), token("2026-07-16T12:02:00Z", usage(11), rate_limits={"used": 3})])
+        write_state(
+            self.codex_root / "state_5.sqlite",
+            [
+                ("default", str(default_path), "gpt-default"),
+                ("kept", str(kept_path), "gpt-kept"),
+                ("gone", str(gone_path), "gpt-gone"),
+                ("never", str(never_indexed_path), "gpt-never"),
+            ],
+        )
+        self.import_source()
+        gone_path.unlink()
+        self.import_source()
+        generation = self.unibase.settings()["generation"]
+
+        result = self.import_source()
+
+        events = self.unibase.active_event_rows("codex")
+        self.assertEqual(sum(row["input_tokens"] for row in events), 23)
+        self.assertEqual({row["model"] for row in events}, {"gpt-default", "gpt-kept", "gpt-gone"})
+        # The indexed rollout is retained; a row that never had a file adds nothing.
+        self.assertEqual(result["files"], 3)
+        self.assertEqual(result["scanned_files"], 0)
+        self.assertEqual(self.unibase.settings()["generation"], generation)
+        source = self.unibase.sources("codex")[0]
+        self.assertEqual(source["discovery_status"], "ready")
+        self.assertFalse(source["stale"], "a stale source is force-rescanned in full on every refresh")
+        self.assertIsNone(source["error"])
+        self.assertEqual(source["file_count"], 3)
+
+    def test_required_state_inventory_accepts_a_state_row_for_a_deleted_rollout(self):
+        external_path = self.root / ".codex-work" / "sessions" / "b" / "rollout-external.jsonl"
+        (self.codex_root / "sessions").mkdir(parents=True)
+        write_state(self.codex_root / "state_5.sqlite", [("external", str(external_path), "gpt-external")])
+
+        codex_usage.import_codex_source(
+            self.unibase,
+            self.unibase.sources("codex")[0],
+            require_state_inventory=True,
+        )
+
+        self.assertEqual(self.unibase.sources("codex")[0]["discovery_status"], "ready")
 
     def test_required_state_inventory_rejects_incomplete_reindex_input(self):
         (self.codex_root / "sessions").mkdir(parents=True)
