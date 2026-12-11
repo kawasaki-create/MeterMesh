@@ -43,7 +43,8 @@ async function assertPortsFree() {
 function start(name, command, args) {
   const child = spawn(command, args, {
     stdio: "inherit",
-    shell: false
+    shell: false,
+    windowsHide: isWindows
   });
   children.push(child);
   child.on("exit", (code, signal) => {

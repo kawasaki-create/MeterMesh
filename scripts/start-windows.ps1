@@ -6,6 +6,15 @@ $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $projectRoot
 
+# Some Windows shells (including scheduled tasks) do not inherit the Node.js
+# installer path even when Node.js is installed system-wide. Add the standard
+# location before checking commands so automated startup is reliable.
+$nodeInstallPath = Join-Path ${env:ProgramFiles} "nodejs"
+if ((Test-Path -LiteralPath (Join-Path $nodeInstallPath "node.exe")) -and
+    -not (Get-Command "node" -ErrorAction SilentlyContinue)) {
+  $env:Path = "$nodeInstallPath;$env:Path"
+}
+
 function Require-Command([string]$Name, [string]$InstallHint) {
   if (-not (Get-Command $Name -ErrorAction SilentlyContinue)) {
     throw "$Name is required. $InstallHint"
